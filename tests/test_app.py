@@ -110,11 +110,27 @@ def test_schema_defines_all_seven_3nf_tables_and_constraints():
 
 def test_seed_and_queries_files_integrity():
     seed_sql = (ROOT_DIR / "sql" / "02_seed_data.sql").read_text(encoding="utf-8")
-    for table in ["stations", "trains", "train_classes", "train_schedules", "passengers", "bookings", "payments"]:
+    for table in [
+        "stations",
+        "trains",
+        "train_classes",
+        "train_schedules",
+        "passengers",
+        "bookings",
+        "payments",
+    ]:
         assert f"INSERT INTO {table}" in seed_sql
 
     queries_sql = (ROOT_DIR / "sql" / "03_queries.sql").read_text(encoding="utf-8")
-    for keyword in ["INNER JOIN", "LEFT JOIN", "GROUP BY", "HAVING", "EXPLAIN", "START TRANSACTION", "FOR UPDATE"]:
+    for keyword in [
+        "INNER JOIN",
+        "LEFT JOIN",
+        "GROUP BY",
+        "HAVING",
+        "EXPLAIN",
+        "START TRANSACTION",
+        "FOR UPDATE",
+    ]:
         assert keyword in queries_sql
 
 
@@ -131,6 +147,8 @@ def test_translate_mysql_errors():
     assert "referenced" in translate_mysql_error(fk_del).lower()
     assert "check constraint" in translate_mysql_error(chk).lower()
     assert "init_db.py" in translate_mysql_error(missing_db)
+    duplicate_schedule = MySQLError(msg="Duplicate entry for key uq_train_class_date", errno=1062)
+    assert "schedule" in translate_mysql_error(duplicate_schedule).lower()
 
 
 def test_serialize_rows():
@@ -152,14 +170,83 @@ def test_portal_renders_all_sections(client):
     resp = client.get("/portal")
     assert resp.status_code == 200
     html = resp.get_data(as_text=True)
-    for section_id in ["view-book", "view-pnr", "view-manage", "view-schema", "view-sqllab"]:
+    for section_id in ["view-pnr", "view-manage", "view-schema", "view-sqllab", "view-diagram"]:
         assert section_id in html
+    assert "view-book" not in html and "booking-dialog" not in html
+    assert "Book a ticket" not in html and "view-notices" in html
+    assert 'data-view="diagram"' in html and "ER Diagram" in html
+
+
+def test_admin_diagram_groups_all_declared_tables_and_links(client, monkeypatch):
+    import re
+    from er_diagram import DIAGRAMS, TABLES
+    from init_db import SQL_FILES
+
+    sql = "\n".join(file.read_text(encoding="utf-8") for file in SQL_FILES)
+    definitions = re.findall(r"CREATE TABLE (?:IF NOT EXISTS )?(\w+)\s*\((.*?)\) ENGINE", sql, re.S)
+    assert {name for name, _ in definitions} == set(TABLES)
+    views = [set(name for row in grid for name in row) for grid in DIAGRAMS.values()]
+    for name, definition in definitions:
+        for parent in re.findall(r"REFERENCES (\w+)", definition):
+            assert any({parent, name} <= view for view in views), (parent, name)
+    monkeypatch.setattr(flask_app, "diagram_metadata", lambda: {"groups": [], "tables": {}, "links": []})
+    assert client.get("/api/admin/er-diagram").json == {"groups": [], "tables": {}, "links": []}
+
+
+def test_diagram_composite_keys_and_cardinality():
+    from er_diagram import build_diagram
+
+    def column(name, key, pos, parent=None):
+        return dict(
+            entity="booking_identity",
+            field_name=name,
+            field_type="int",
+            key_name=key,
+            key_position=pos,
+            parent_table=parent,
+            parent_field=name if parent else None,
+        )
+
+    data = build_diagram(
+        [
+            column("booking_id", "PRIMARY", 1),
+            column("booking_id", "fk_person", 1, "booking_passengers"),
+            column("person_no", "PRIMARY", 2),
+            column("person_no", "fk_person", 2, "booking_passengers"),
+        ]
+    )
+    assert len(data["tables"]["booking_identity"]["columns"]) == 2
+    assert data["links"] == [
+        dict(
+            parent="booking_passengers",
+            child="booking_identity",
+            fields=["booking_id", "person_no"],
+            references=["booking_id", "person_no"],
+            many=False,
+        )
+    ]
+    data = build_diagram(
+        [
+            column("booking_id", "PRIMARY", 1),
+            column("booking_id", "fk_booking", 1, "bookings"),
+            column("person_no", "PRIMARY", 2),
+        ]
+    )
+    assert data["links"][0]["many"] is True
 
 
 def test_stations_crud_and_fk_delete_error(client, monkeypatch):
     def handler(sql, params, cur):
         if sql.startswith("SELECT station_id, station_code"):
-            return [{"station_id": 1, "station_code": "NDLS", "station_name": "New Delhi", "city": "Delhi", "state": "Delhi"}]
+            return [
+                {
+                    "station_id": 1,
+                    "station_code": "NDLS",
+                    "station_name": "New Delhi",
+                    "city": "Delhi",
+                    "state": "Delhi",
+                }
+            ]
         if sql.startswith("INSERT INTO stations"):
             cur.lastrowid = 9
             cur.rowcount = 1
@@ -217,118 +304,91 @@ def test_train_and_schedule_input_validations(client):
 def test_passenger_validation(client):
     res = client.post(
         "/api/passengers",
-        json={"full_name": "Test", "email": "not-an-email", "phone": "9999999999", "age": 25, "gender": "Male"},
+        json={
+            "full_name": "Test",
+            "email": "not-an-email",
+            "phone": "9999999999",
+            "age": 25,
+            "gender": "Male",
+        },
     )
     assert res.status_code == 400
     assert "valid email" in res.get_json()["error"]
 
     res_age = client.post(
         "/api/passengers",
-        json={"full_name": "Test", "email": "test@example.com", "phone": "9999999999", "age": 150, "gender": "Male"},
+        json={
+            "full_name": "Test",
+            "email": "test@example.com",
+            "phone": "9999999999",
+            "age": 150,
+            "gender": "Male",
+        },
     )
     assert res_age.status_code == 400
 
 
-def test_cannot_book_after_departure_today(client, monkeypatch):
-    def departed(sql, params, cur):
-        assert "FOR UPDATE" in sql and "departure_at" in sql
-        return [dict(status="Scheduled", available_seats=5,
-                     departure_at=datetime.now(flask_app.IST).replace(hour=0, minute=0, second=0))]
-
-    connection = FakeConnection(departed)
-    monkeypatch.setattr(flask_app, "get_connection", lambda: connection)
-    response = client.post("/api/bookings", json=dict(
-        schedule_id=1, passenger_id=1, seats_booked=1, payment_mode="UPI"))
-    assert response.status_code == 400 and "closed" in response.json["error"]
-    assert connection.rolled_back and not connection.committed
+def test_staff_cannot_book_even_with_valid_details(client):
+    payload = dict(schedule_id=1, passenger_id=1, seats_booked=1, payment_mode="UPI")
+    for route in ("bookings", "passenger/hold", "passenger/payment"):
+        assert client.post("/api/" + route, json=payload).status_code == 403
 
 
-def test_booking_overbooking_rolls_back_and_valid_booking_commits(client, monkeypatch):
-    connections = []
-    departure = datetime.now(flask_app.IST) + timedelta(days=1)
-
-    def handler_insufficient(sql, params, cur):
-        if "FOR UPDATE" in sql:
-            return [{"schedule_id": 1, "departure_at": departure, "available_seats": 1, "status": "Scheduled", "base_fare": Decimal("1000.00")}]
-        return []
-
-    def make_conn_insufficient():
-        c = FakeConnection(handler_insufficient)
-        connections.append(c)
-        return c
-
-    monkeypatch.setattr(flask_app, "get_connection", make_conn_insufficient)
-    res_fail = client.post(
-        "/api/bookings",
-        json={"schedule_id": 1, "passenger_id": 1, "seats_booked": 3, "payment_mode": "UPI"},
+@pytest.mark.parametrize(
+    "minutes, label, can_cancel",
+    [
+        (-1, "Confirmed", True),
+        (0, "Departed", False),
+        (129, "Departed", False),
+        (130, "Completed", False),
+        (1440, "Completed", False),
+    ],
+)
+def test_ticket_lifecycle_crosses_midnight(minutes, label, can_cancel):
+    row = dict(
+        journey_date="2026-12-18",
+        departure_time="23:00:00",
+        arrival_time="01:10:00",
+        arrival_day=1,
+        booking_status="Confirmed",
+        schedule_status="Scheduled",
     )
-    assert res_fail.status_code == 409
-    assert "Only 1 seat(s) available" in res_fail.get_json()["error"]
-    assert connections[-1].started_tx is True
-    assert connections[-1].rolled_back is True
-    assert connections[-1].committed is False
-
-    # Now test successful atomic booking
-    def handler_ok(sql, params, cur):
-        if "FOR UPDATE" in sql:
-            return [{"schedule_id": 1, "departure_at": departure, "available_seats": 5, "status": "Scheduled", "class_code":"SL","train_type":"Express","base_fare": Decimal("1000.00")}]
-        if "SELECT passenger_id FROM passengers" in sql:
-            return [{"passenger_id": 1}]
-        if "UPDATE train_schedules" in sql:
-            cur.rowcount = 1
-            return []
-        if "INSERT INTO bookings" in sql:
-            cur.lastrowid = 10
-            cur.rowcount = 1
-            return []
-        if "INSERT INTO payments" in sql:
-            cur.lastrowid = 10
-            cur.rowcount = 1
-            return []
-        if "FROM bookings b" in sql:
-            return [{
-                "booking_id": 10,
-                "pnr_number": params[0],
-                "seats_booked": 2,
-                "total_fare": Decimal("2051.80"),
-                "booking_status": "Confirmed",
-                "booking_date": date.today(),
-                "passenger_name": "Aarav Sharma",
-                "passenger_age": 24,
-                "passenger_gender": "Male",
-                "train_number": "12951",
-                "train_name": "Mumbai Rajdhani",
-                "source_code": "NDLS",
-                "destination_code": "BCT",
-                "journey_date": date.today() + timedelta(days=1),
-                "class_code": "3A",
-                "payment_mode": "UPI",
-                "payment_status": "Success",
-                "transaction_ref": "TXN1234567",
-            }]
-        return []
-
-    def make_conn_ok():
-        c = FakeConnection(handler_ok)
-        connections.append(c)
-        return c
-
-    monkeypatch.setattr(flask_app, "get_connection", make_conn_ok)
-    res_ok = client.post(
-        "/api/bookings",
-        json={"schedule_id": 1, "passenger_id": 1, "seats_booked": 2, "payment_mode": "UPI"},
-    )
-    assert res_ok.status_code == 201
-    ticket = res_ok.get_json()
+    instant = datetime(2026, 12, 18, 23) + timedelta(minutes=minutes)
+    ticket = flask_app.journey_state(row, instant)
     assert ticket["booking_status"] == "Confirmed"
-    assert ticket["total_fare"] == 2051.8
-    assert connections[-2].committed is True
+    assert ticket["ticket_status"] == label and ticket["can_cancel"] is can_cancel
+    ticket["booking_status"] = "Cancelled"
+    assert flask_app.journey_state(ticket, instant)["ticket_status"] == "Cancelled"
+    assert not ticket["can_cancel"]
+
+
+@pytest.mark.parametrize("role", ["admin", "passenger"])
+def test_no_cancellation_after_departure(client, monkeypatch, role):
+    monkeypatch.setattr(
+        flask_app.auth,
+        "read_account",
+        lambda _: dict(account_id=1, passenger_id=2, auth_version=1, role=role),
+    )
+
+    def handler(sql, params, cur):
+        assert "FOR UPDATE" in sql
+        if "FROM bookings" in sql:
+            return [dict(booking_id=1, schedule_id=2, seats_booked=1, booking_status="Confirmed")]
+        return [dict(departure_at=flask_app.now() - timedelta(seconds=1), status="Scheduled")]
+
+    connection = FakeConnection(handler)
+    monkeypatch.setattr(flask_app, "get_connection", lambda: connection)
+    res = client.post("/api/bookings/cancel/PNR123", json={})
+    assert res.status_code == 409 and "closed" in res.json["error"]
+    assert connection.rolled_back and not connection.committed
 
 
 def test_cancel_booking_double_cancel_guard_and_refund(client, monkeypatch):
     def handler_already_cancelled(sql, params, cur):
         if "FOR UPDATE" in sql:
-            return [{"booking_id": 6, "schedule_id": 3, "seats_booked": 1, "booking_status": "Cancelled"}]
+            return [
+                {"booking_id": 6, "schedule_id": 3, "seats_booked": 1, "booking_status": "Cancelled"}
+            ]
         return []
 
     monkeypatch.setattr(flask_app, "get_connection", lambda: FakeConnection(handler_already_cancelled))
@@ -340,10 +400,26 @@ def test_cancel_booking_double_cancel_guard_and_refund(client, monkeypatch):
 
     def handler_cancel_ok(sql, params, cur):
         executed_sqls.append(sql)
+        if "departure_at" in sql:
+            return [{"departure_at": flask_app.now() + timedelta(days=1), "status": "Scheduled"}]
         if "FOR UPDATE" in sql:
-            return [{"booking_id": 1, "schedule_id": 1, "seats_booked": 3, "booking_status": "Confirmed"}]
+            return [
+                {"booking_id": 1, "schedule_id": 1, "seats_booked": 3, "booking_status": "Confirmed"}
+            ]
         if "FROM bookings b" in sql:
-            return [{"booking_id": 1, "pnr_number": "PNR1002001", "booking_status": "Cancelled", "payment_status": "Refunded"}]
+            return [
+                {
+                    "booking_id": 1,
+                    "pnr_number": "PNR1002001",
+                    "booking_status": "Cancelled",
+                    "payment_status": "Refunded",
+                    "journey_date": "2026-01-01",
+                    "departure_time": "03:00:00",
+                    "arrival_time": "05:00:00",
+                    "arrival_day": 0,
+                    "schedule_status": "Scheduled",
+                }
+            ]
         return []
 
     conn = FakeConnection(handler_cancel_ok)

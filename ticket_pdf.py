@@ -26,7 +26,7 @@ def render(t):
     pdf.rect(0, 39, 210, 2, style="F")
     pdf.set_text_color(255, 255, 255)
     line("RailReserve   /   E-TICKET", 25, True, 12)
-    line("PNR   " + t["pnr_number"] + "      |      " + t["booking_status"].upper(), 15, True, 10)
+    line("PNR   " + t["pnr_number"] + "      |      " + t["ticket_status"].upper(), 15, True, 10)
     pdf.set_y(48)
     pdf.set_text_color(*BLUE)
     line(f"{t['train_number']}   {t['train_name']}", 20, True, 10)

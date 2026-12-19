@@ -88,21 +88,21 @@ Suppose all reservation data were stored in a single flat table:
 
 ## 4. SQL Query Development & Optimization
 
-The reporting and analytical queries are stored in [`sql/03_queries.sql`](../sql/03_queries.sql) and can also be run inside the app's **Reports** tab.
+[`sql/03_queries.sql`](../sql/03_queries.sql) contains example queries. The admin **Reports** tab runs the operational reports defined in [`app.py`](../app.py).
 - **Multi-Table `INNER JOIN`s:** Route search joins `train_schedules`, `trains`, `train_classes`, and `stations` twice using aliases (`src`, `dst`).
-- **Aggregates (`GROUP BY`, `HAVING`, `COUNT`, `SUM`):** Revenue and seat-sales report filtered to `booking_status = 'Confirmed'`.
+- **Aggregates (`GROUP BY`, `HAVING`, `COUNT`, `SUM`):** Revenue sums successful simulated payments. Occupancy counts seats on confirmed bookings.
 - **Subqueries:** Scalar nested subquery for *Trains Earning Above Average Revenue*; correlated subquery for *Frequent Passengers (>1 booking)*.
 - **Outer Join Edge Case:** `LEFT JOIN ... WHERE t.train_id IS NULL` identifies stations with zero scheduled departures.
 - **Indexing & `EXPLAIN`:** Composite index `idx_trains_route(source_station_id, destination_station_id)` and `idx_schedule_date_train(journey_date, train_id, class_id)` accelerate searches; verified with `EXPLAIN`.
 - **Edge Cases & Concurrency:**
   - `START TRANSACTION` + `SELECT ... FOR UPDATE` prevents race-condition overbooking.
-  - Double-cancellation is blocked (`booking_status = 'Cancelled'` check).
+  - Cancellation locks the reservation and departure, rejecting duplicates and requests at or after the scheduled departure time in IST.
   - Past journey dates and cancelled schedules are rejected before booking.
 
 ---
 
 ## 5. Application integration
 
-The Flask server routes each signed-in account to a role-specific interface at `/portal`. The admin overview brings together departures, booking lookup, timetable updates and reports. Passengers search for a route and compare the train’s configured classes, select available places, review rules, simulate payment and download a ticket.
+The Flask server routes each signed-in account to a role-specific interface at `/portal`. Staff can manage schedules, look up existing tickets, publish notices, view reports and explore the ER diagram. Ticket creation requires passenger checkout. Journey labels reflect departure and arrival times while preserving the reservation history. Passengers search for a route and compare the train’s configured classes, select available places, review rules, simulate payment and download a ticket.
 
 The core schema is extended by account, inventory, pricing and verification migrations. See the [setup guide](../README.md) for update steps, email configuration and passenger document handling.

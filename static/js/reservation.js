@@ -9,7 +9,8 @@ const codes = {
   Aisle: "A",
 };
 const idTypes = ["Aadhaar", "Passport", "Voter ID", "Driving licence", "PAN card"];
-const duration = (r) => Math.floor(r.duration / 60) + "h " + String(r.duration % 60).padStart(2, "0") + "m";
+const duration = (r) =>
+  Math.floor(r.duration / 60) + "h " + String(r.duration % 60).padStart(2, "0") + "m";
 const proofFields = {
   Aadhaar: [
     "Last 4 Aadhaar digits",
@@ -40,7 +41,22 @@ const preferences = {
 };
 
 export function booking(ui) {
-  const { $, $$, escape: e, icon, money, short, time, city, station, opt, api, show, error, screen } = ui;
+  const {
+    $,
+    $$,
+    escape: e,
+    icon,
+    money,
+    short,
+    time,
+    city,
+    station,
+    opt,
+    api,
+    show,
+    error,
+    screen,
+  } = ui;
   let offer,
     berths = [],
     chosen = [],
@@ -79,7 +95,8 @@ export function booking(ui) {
   function updateAssignments() {
     for (let i = 0; i < ui.query.travellers; i++) {
       $("#assignment-" + i).innerHTML =
-        seatName(chosen[i]) || (berths.length ? "Select a place on the coach" : "Seat number unassigned");
+        seatName(chosen[i]) ||
+        (berths.length ? "Select a place on the coach" : "Seat number unassigned");
     }
     $("#continue").disabled = !!berths.length && chosen.length !== ui.query.travellers;
   }
@@ -171,7 +188,9 @@ export function booking(ui) {
       if (id !== requestId) return;
       offer = result.offer;
       berths = result.berths;
-      chosen = chosen.filter((id) => berths.some((b) => b.inventory_id === id && b.state === "Available"));
+      chosen = chosen.filter((id) =>
+        berths.some((b) => b.inventory_id === id && b.state === "Available"),
+      );
       activeCoach = berths[0]?.coach_code;
       show(
         2,
@@ -464,24 +483,49 @@ export function booking(ui) {
       busy = false;
     }
   }
+  // Recheck open ticket and history views when a timetable boundary passes.
+  // The server remains authoritative even if the browser was asleep.
+  let journeyTimer;
+  function watchJourneys(rows, current, refresh) {
+    clearTimeout(journeyTimer);
+    let next = Infinity;
+    for (const t of rows) {
+      if (t.booking_status === "Cancelled") continue;
+      if (!t.closed) next = Math.min(next, Date.parse(t.departure_at));
+      else if (t.journey_status === "Departed") next = Math.min(next, Date.parse(t.arrival_at));
+    }
+    if (!Number.isFinite(next)) return;
+    journeyTimer = setTimeout(
+      () => {
+        if (current.isConnected) refresh();
+      },
+      Math.min(2147483000, Math.max(500, next - ui.now() + 150)),
+    );
+  }
   function group(t) {
     if (t.booking_status === "Cancelled" || t.schedule_status === "Cancelled") return "Cancelled";
-    return Date.parse(t.journey_date + "T" + t.departure_time + "+05:30") > Date.now() ? "Upcoming" : "Past";
+    return t.closed ? "Past" : "Upcoming";
   }
   function trip(b) {
     return `<div class="item between"><div><h3>${e(b.source_code)} → ${e(b.destination_code)}</h3>
-      <p>${e(b.train_name)} · ${e(b.class_code)}</p><p class="muted">${short(b.journey_date)} · ${time(b.departure_time)} IST · ${duration(b)} · ${money(b.total_fare)} · ${e(b.booking_status)}</p></div>
+      <p>${e(b.train_name)} · ${e(b.class_code)}</p><p class="muted">${short(b.journey_date)} · ${time(b.departure_time)} IST · ${duration(b)} · ${money(b.total_fare)} · ${e(b.ticket_status)}</p></div>
       <button class="secondary" data-ticket="${e(b.pnr_number)}">View ${e(b.pnr_number)} ${icon("arrow")}</button></div>`;
   }
   function upcoming() {
-    return (
-      ui.history
-        .filter((b) => group(b) === "Upcoming")
-        .sort((a, b) => (a.journey_date + a.departure_time).localeCompare(b.journey_date + b.departure_time))
+    const trips = $("#trips");
+    const future = ui.history.filter(
+      (b) => group(b) === "Upcoming" && Date.parse(b.departure_at) > ui.now(),
+    );
+    watchJourneys(future, trips, upcoming);
+    trips.innerHTML =
+      future
+        .sort((a, b) =>
+          (a.journey_date + a.departure_time).localeCompare(b.journey_date + b.departure_time),
+        )
         .slice(0, 3)
         .map(trip)
-        .join("") || '<p class="muted">No upcoming journeys. Your next reservation will appear here.</p>'
-    );
+        .join("") ||
+      '<p class="muted">No upcoming journeys. Your next reservation will appear here.</p>';
   }
   screen.addEventListener("click", (event) => {
     const button = event.target.closest("[data-ticket]");
@@ -510,6 +554,9 @@ export function booking(ui) {
       }
       $$("[data-list]").forEach((btn) => (btn.onclick = () => filter(btn.dataset.list)));
       filter(selected);
+      watchJourneys(list, $("#tickets"), () =>
+        bookings($('[data-list][aria-pressed="true"]').dataset.list),
+      );
     } catch (err) {
       error(err.message);
       screen.innerHTML = '<button class="secondary" data-nav="bookings">Retry</button>';
@@ -532,9 +579,9 @@ export function booking(ui) {
           <span class="smallcap">E-ticket · ${e(t.class_code)}</span></div>
         <div class="ticket-body">
           <div class="between"><div><span class="smallcap">PNR</span><h2>${code}</h2></div>
-          <strong class="stamp ${t.booking_status === "Confirmed" ? "" : "cancelled"}">${e(t.booking_status)}</strong></div>
+          <strong class="stamp ${t.ticket_status.includes("ancelled") ? "cancelled" : t.closed ? "past" : ""}">${e(t.ticket_status)}</strong></div>
           <h3 class="item">${e(t.train_number)} · ${e(t.train_name)}</h3>
-          <p class="muted">${short(t.journey_date)} ${t.journey_date.slice(0, 4)} · ${e(t.schedule_status)} · ${t.seats_booked} traveller${t.seats_booked === 1 ? "" : "s"}</p>
+          <p class="muted">${short(t.journey_date)} ${t.journey_date.slice(0, 4)} · ${e(t.journey_status)} · ${t.seats_booked} traveller${t.seats_booked === 1 ? "" : "s"}</p>
           <div class="times"><div><b>${time(t.departure_time)}</b>${e(t.source_code)}</div>
           <div class="line">${icon("train")}<div></div>${duration(t)} · IST</div><div><b>${time(t.arrival_time)}</b>${e(t.destination_code)}${t.arrival_day ? " (+" + t.arrival_day + "d)" : ""}</div></div>
           <div class="between muted"><span>${e(t.source_name)}</span><span>${e(t.destination_name)}</span></div>
@@ -554,6 +601,11 @@ export function booking(ui) {
       );
       $("#my-tickets").onclick = () => bookings(group(t));
       if (t.can_cancel) $("#cancel").onclick = () => cancel(t);
+      watchJourneys([t], $(".ticket-wrap"), () => {
+        if (id !== requestId) return;
+        if ($("#confirm-cancel")) $("#modal").close();
+        ticket(t.pnr_number);
+      });
     } catch (err) {
       show(
         -1,

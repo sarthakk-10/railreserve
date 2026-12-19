@@ -5,8 +5,8 @@ JOINs, aggregates, subqueries, constraints, and ACID transactions.
 """
 
 import os
+import math
 import re
-import secrets
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -16,8 +16,17 @@ from mysql.connector import Error as MySQLError
 import auth
 from fares import price
 from delivery import email_admin, setup_gmail
+from er_diagram import diagram_metadata
 from passenger import passenger, init_portal
-from passenger_repository import restore_places, PNR_DETAILS_SQL, departure_closed
+from passenger_repository import (
+    restore_places,
+    PNR_DETAILS_SQL,
+    journey_state,
+    lock_schedule,
+    now,
+    one,
+    transaction,
+)
 from db import DatabaseError, get_connection, serialize_rows, translate_mysql_error
 
 app = Flask(__name__)
@@ -32,12 +41,22 @@ VALID_TRAIN_TYPES = {"Rajdhani", "Shatabdi", "Express", "Superfast", "Local"}
 VALID_CLASSES = {"SL", "3A", "2A", "1A", "CC"}
 VALID_SCHEDULE_STATUS = {"Scheduled", "Delayed", "Cancelled"}
 VALID_GENDERS = {"Male", "Female", "Other"}
-VALID_PAYMENT_MODES = {"UPI", "Credit Card", "Debit Card", "Net Banking"}
+FIELD_LIMITS = {
+    "station_code": 10,
+    "station_name": 100,
+    "city": 60,
+    "state": 60,
+    "train_number": 10,
+    "train_name": 100,
+    "full_name": 100,
+    "email": 120,
+    "phone": 15,
+}
 
 REPORT_QUERIES = {
     "route_join": {
-        "title": "1. Route Search (Multi-Table INNER JOIN + Aliases)",
-        "description": "Joins the stations table twice (src & dst) alongside trains, classes, and schedules.",
+        "title": "Upcoming departures",
+        "description": "Future services by class, ordered by departure time in IST.",
         "sql": """
             SELECT
                 t.train_number,
@@ -48,39 +67,43 @@ REPORT_QUERIES = {
                 tc.class_code,
                 tc.base_fare,
                 ts.journey_date,
-                ts.available_seats,
+                t.departure_time,
+                GREATEST(0, ts.available_seats - (SELECT COALESCE(SUM(h.quantity),0)
+                  FROM seat_holds h WHERE h.schedule_id=ts.schedule_id AND h.state='active'
+                  AND h.expires_at>UTC_TIMESTAMP(6))) AS seats_free,
                 ts.status
             FROM train_schedules ts
             INNER JOIN trains t         ON ts.train_id = t.train_id
             INNER JOIN train_classes tc ON ts.class_id = tc.class_id
             INNER JOIN stations src     ON t.source_station_id = src.station_id
             INNER JOIN stations dst     ON t.destination_station_id = dst.station_id
-            WHERE ts.journey_date >= CURDATE()
+            WHERE TIMESTAMP(ts.journey_date,t.departure_time) > UTC_TIMESTAMP() + INTERVAL 330 MINUTE
+              AND ts.status <> 'Cancelled'
             ORDER BY ts.journey_date, t.departure_time
         """.strip(),
     },
     "revenue_aggregate": {
-        "title": "2. Revenue Per Train (GROUP BY + HAVING + Aggregates)",
-        "description": "Uses COUNT, SUM, and HAVING to summarize Confirmed ticket revenue per train.",
+        "title": "Revenue by train",
+        "description": "Successful simulated payments across all dates. Refunds are excluded.",
         "sql": """
             SELECT
                 t.train_number,
                 t.train_name,
-                COUNT(b.booking_id) AS confirmed_bookings,
+                COUNT(b.booking_id) AS paid_bookings,
                 COALESCE(SUM(b.seats_booked), 0) AS seats_sold,
-                COALESCE(SUM(b.total_fare), 0.00) AS total_revenue
+                SUM(p.amount) AS total_revenue
             FROM trains t
             INNER JOIN train_schedules ts ON t.train_id = ts.train_id
             INNER JOIN bookings b         ON ts.schedule_id = b.schedule_id
-            WHERE b.booking_status = 'Confirmed'
+            INNER JOIN payments p ON b.booking_id=p.booking_id
+            WHERE p.payment_status='Success'
             GROUP BY t.train_id, t.train_number, t.train_name
-            HAVING total_revenue > 1000
             ORDER BY total_revenue DESC
         """.strip(),
     },
     "occupancy": {
-        "title": "3. Schedule Occupancy % (Derived Calculation)",
-        "description": "Calculates booked seats and occupancy percentage across scheduled runs.",
+        "title": "Seat occupancy",
+        "description": "Confirmed seats as a share of class capacity. Excludes cancelled services and payment holds.",
         "sql": """
             SELECT
                 t.train_number,
@@ -88,43 +111,48 @@ REPORT_QUERIES = {
                 tc.class_code,
                 ts.journey_date,
                 tc.total_seats,
-                ts.available_seats,
-                (tc.total_seats - ts.available_seats) AS booked_seats,
-                ROUND(((tc.total_seats - ts.available_seats) * 100.0) / tc.total_seats, 2) AS occupancy_pct
+                COALESCE(sold.seats,0) AS booked_seats,
+                ROUND(COALESCE(sold.seats,0) * 100.0 / tc.total_seats, 2) AS occupancy_pct
             FROM train_schedules ts
             INNER JOIN trains t         ON ts.train_id = t.train_id
             INNER JOIN train_classes tc ON ts.class_id = tc.class_id
+            LEFT JOIN (SELECT schedule_id,SUM(seats_booked) AS seats
+                       FROM bookings WHERE booking_status='Confirmed' GROUP BY schedule_id) sold
+                       ON sold.schedule_id=ts.schedule_id
+            WHERE ts.status<>'Cancelled'
             ORDER BY occupancy_pct DESC, ts.journey_date ASC
         """.strip(),
     },
     "above_avg_subquery": {
-        "title": "4. Trains Above Average Revenue (Nested Subquery)",
-        "description": "Compares each train's revenue against the average train revenue using a subquery.",
+        "title": "Above-average revenue",
+        "description": "Trains above the all-time average among services with successful payments.",
         "sql": """
             SELECT
                 t.train_number,
                 t.train_name,
-                SUM(b.total_fare) AS train_revenue
+                SUM(p.amount) AS train_revenue
             FROM trains t
             INNER JOIN train_schedules ts ON t.train_id = ts.train_id
             INNER JOIN bookings b         ON ts.schedule_id = b.schedule_id
-            WHERE b.booking_status = 'Confirmed'
+            INNER JOIN payments p ON b.booking_id=p.booking_id
+            WHERE p.payment_status='Success'
             GROUP BY t.train_id, t.train_number, t.train_name
-            HAVING SUM(b.total_fare) > (
+            HAVING SUM(p.amount) > (
                 SELECT AVG(sub.rev)
                 FROM (
-                    SELECT SUM(b2.total_fare) AS rev
+                    SELECT SUM(p2.amount) AS rev
                     FROM train_schedules ts2
                     INNER JOIN bookings b2 ON ts2.schedule_id = b2.schedule_id
-                    WHERE b2.booking_status = 'Confirmed'
+                    INNER JOIN payments p2 ON b2.booking_id=p2.booking_id
+                    WHERE p2.payment_status='Success'
                     GROUP BY ts2.train_id
                 ) AS sub
             )
         """.strip(),
     },
     "frequent_passengers": {
-        "title": "5. Frequent Passengers >1 Booking (Correlated Subquery)",
-        "description": "Uses a correlated subquery to count bookings per passenger.",
+        "title": "Repeat passengers",
+        "description": "Passengers with more than one reservation, including past and cancelled journeys.",
         "sql": """
             SELECT
                 p.passenger_id,
@@ -145,8 +173,8 @@ REPORT_QUERIES = {
         """.strip(),
     },
     "unused_stations": {
-        "title": "6. Stations With No Departing Trains (LEFT JOIN + IS NULL)",
-        "description": "Identifies stations without any scheduled departure.",
+        "title": "Stations without departures",
+        "description": "Stations that are not a starting point for any train.",
         "sql": """
             SELECT
                 s.station_id,
@@ -161,7 +189,7 @@ REPORT_QUERIES = {
     },
     "explain_index": {
         "title": "7. Query Optimization Plan (EXPLAIN + idx_trains_route)",
-        "description": "Verifies MySQL uses composite index idx_trains_route instead of full table scan.",
+        "description": "How MySQL looks up trains on a route.",
         "sql": """
             EXPLAIN
             SELECT t.train_number, t.train_name, t.departure_time
@@ -189,8 +217,9 @@ def api_handler(fn):
             errno = getattr(exc, "errno", None)
             status = 409 if errno in (1062, 1451) else 400
             return jsonify({"error": msg}), status
-        except Exception as exc:
-            return jsonify({"error": f"Unexpected server error: {exc}"}), 500
+        except Exception:
+            app.logger.exception("Error handling %s", request.endpoint)
+            return jsonify(error="Unable to complete this request. Please try again."), 500
 
     return wrapper
 
@@ -202,11 +231,29 @@ def require_fields(data: dict | None, fields: list[str]) -> dict:
     missing = [f for f in fields if data.get(f) is None or str(data.get(f)).strip() == ""]
     if missing:
         raise ValueError(f"Missing required field(s): {', '.join(missing)}.")
+    for field in fields:
+        if field not in {
+            "age",
+            "source_station_id",
+            "destination_station_id",
+            "train_id",
+            "class_id",
+            "total_seats",
+            "base_fare",
+            "available_seats",
+        } and not isinstance(data[field], str):
+            raise ValueError(f"Invalid {field.replace('_', ' ')}.")
+        if field in FIELD_LIMITS and len(data[field].strip()) > FIELD_LIMITS[field]:
+            raise ValueError(
+                f"Use up to {FIELD_LIMITS[field]} characters for {field.replace('_', ' ')}."
+            )
     return data
 
 
 def parse_positive_int(value, label: str, minimum: int = 1, maximum: int | None = None) -> int:
     """Parse and range-check an integer field."""
+    if isinstance(value, (bool, float)):
+        raise ValueError(f"{label} must be a whole number.")
     try:
         num = int(value)
     except (TypeError, ValueError) as exc:
@@ -219,12 +266,14 @@ def parse_positive_int(value, label: str, minimum: int = 1, maximum: int | None 
 
 def parse_positive_float(value, label: str) -> float:
     """Parse a strictly positive decimal value."""
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a valid number.")
     try:
         num = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{label} must be a valid number.") from exc
-    if num <= 0:
-        raise ValueError(f"{label} must be greater than 0.")
+    if not math.isfinite(num) or not 0.01 <= num <= 99999999.99:
+        raise ValueError(f"{label} must be between 0.01 and 99999999.99.")
     return round(num, 2)
 
 
@@ -237,15 +286,12 @@ def validate_email(email: str) -> str:
 
 def validate_phone(phone: str) -> str:
     cleaned = phone.strip()
-    if not re.match(r"^[0-9+\-\s]{7,15}$", cleaned):
+    if (
+        not re.fullmatch(r"\+?[0-9][0-9 -]*", cleaned)
+        or not 7 <= sum(c.isdigit() for c in cleaned) <= 15
+    ):
         raise ValueError("Phone number must be 7 to 15 digits.")
     return cleaned
-
-
-def generate_code(prefix: str, length: int = 7) -> str:
-    """Generate a readable unique reference like PNR4829104 or TXN8392011."""
-    digits = "".join(str(secrets.randbelow(10)) for _ in range(length))
-    return f"{prefix}{digits}"
 
 
 def run_query(sql: str, params: tuple = (), fetch: str = "all"):
@@ -283,9 +329,10 @@ def run_write(sql: str, params: tuple = ()) -> tuple[int, int]:
 # ----------------------------------------------------------------------------
 @app.route("/")
 def index():
-    return render_template("landing.html", contact=os.getenv(
-        "CONTACT_URL", "https://github.com/sarthakk-10/railreserve/issues"
-    ))
+    return render_template(
+        "landing.html",
+        contact=os.getenv("CONTACT_URL", "https://github.com/sarthakk-10/railreserve/issues"),
+    )
 
 
 @app.route("/login")
@@ -320,8 +367,13 @@ def get_stats():
             (SELECT COUNT(DISTINCT s.train_id,s.journey_date) FROM train_schedules s JOIN trains t USING(train_id)
              WHERE s.status<>'Cancelled' AND TIMESTAMP(s.journey_date,t.departure_time)>UTC_TIMESTAMP()+INTERVAL 330 MINUTE) AS upcoming_schedules,
             (SELECT COUNT(*) FROM passengers) AS total_passengers,
-            (SELECT COUNT(*) FROM bookings WHERE booking_status = 'Confirmed') AS confirmed_bookings,
-            (SELECT COALESCE(SUM(total_fare), 0.00) FROM bookings WHERE booking_status = 'Confirmed') AS total_revenue
+            (SELECT COUNT(*) FROM bookings b JOIN train_schedules s USING(schedule_id) JOIN trains t USING(train_id)
+              WHERE b.booking_status='Confirmed' AND s.status<>'Cancelled'
+              AND TIMESTAMP(s.journey_date,t.departure_time)>UTC_TIMESTAMP()+INTERVAL 330 MINUTE) AS confirmed_bookings,
+            (SELECT COALESCE(SUM(amount),0) FROM payments WHERE payment_status='Success') AS total_revenue,
+            (SELECT COUNT(DISTINCT s.train_id,s.journey_date) FROM train_schedules s JOIN trains t USING(train_id)
+              WHERE s.status='Delayed' AND TIMESTAMP(s.journey_date,t.departure_time)>UTC_TIMESTAMP()+INTERVAL 330 MINUTE) AS delayed_runs,
+            (SELECT COUNT(*) FROM seat_holds WHERE state='active' AND expires_at>UTC_TIMESTAMP()) AS active_holds
         """,
         fetch="one",
     )
@@ -349,8 +401,6 @@ def create_station():
         ["station_code", "station_name", "city", "state"],
     )
     code = data["station_code"].strip().upper()
-    if len(code) > 10:
-        raise ValueError("Station code must be at most 10 characters.")
     _, new_id = run_write(
         "INSERT INTO stations (station_code, station_name, city, state) VALUES (%s, %s, %s, %s)",
         (code, data["station_name"].strip(), data["city"].strip(), data["state"].strip()),
@@ -380,7 +430,9 @@ def update_station(station_id: int):
         (code, data["station_name"].strip(), data["city"].strip(), data["state"].strip(), station_id),
     )
     if rowcount == 0:
-        exists = run_query("SELECT station_id FROM stations WHERE station_id = %s", (station_id,), fetch="one")
+        exists = run_query(
+            "SELECT station_id FROM stations WHERE station_id = %s", (station_id,), fetch="one"
+        )
         if not exists:
             return jsonify({"error": "Station not found."}), 404
     updated = run_query(
@@ -439,6 +491,15 @@ def list_trains():
     return jsonify(rows)
 
 
+def train_times(data):
+    def clock(value):
+        if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?", value):
+            raise ValueError("Enter a valid 24-hour time.")
+        return value + ":00" if len(value) == 5 else value
+
+    return clock(data["departure_time"]), clock(data["arrival_time"])
+
+
 @app.route("/api/trains", methods=["POST"])
 @api_handler
 def create_train():
@@ -481,14 +542,15 @@ def create_train():
                 train_type,
                 src_id,
                 dst_id,
-                data["departure_time"].strip(),
-                data["arrival_time"].strip(),
+                *train_times(data),
             ),
         )
         train_id = cursor.lastrowid
 
         # Optional initial class setup when creating a train from the UI
         classes = data.get("classes") or []
+        if not isinstance(classes, list) or not all(isinstance(item, dict) for item in classes):
+            raise ValueError("Enter a list of travel classes.")
         for item in classes:
             code = str(item.get("class_code", "")).strip().upper()
             if code not in VALID_CLASSES:
@@ -536,42 +598,56 @@ def update_train(train_id: int):
     if src_id == dst_id:
         raise ValueError("Source station and destination station cannot be the same.")
 
-    rowcount, _ = run_write(
-        """
-        UPDATE trains
-        SET train_number = %s,
-            train_name = %s,
-            train_type = %s,
-            source_station_id = %s,
-            destination_station_id = %s,
-            departure_time = %s,
-            arrival_time = %s
-        WHERE train_id = %s
-        """,
-        (
-            data["train_number"].strip().upper(),
-            data["train_name"].strip(),
-            train_type,
-            src_id,
-            dst_id,
-            data["departure_time"].strip(),
-            data["arrival_time"].strip(),
-            train_id,
-        ),
-    )
-    if rowcount == 0:
-        exists = run_query("SELECT train_id FROM trains WHERE train_id = %s", (train_id,), fetch="one")
-        if not exists:
-            return jsonify({"error": "Train not found."}), 404
+    departure, arrival = train_times(data)
+    with transaction() as cur:
+        current = one(
+            cur,
+            """SELECT train_id,source_station_id,destination_station_id,
+                     CAST(departure_time AS CHAR) dep, CAST(arrival_time AS CHAR) arr
+                     FROM trains WHERE train_id=%s FOR UPDATE""",
+            (train_id,),
+        )
+        if not current:
+            return jsonify(error="Train not found."), 404
+        routing = (src_id, dst_id, departure, arrival)
+        if routing != (
+            current["source_station_id"],
+            current["destination_station_id"],
+            current["dep"],
+            current["arr"],
+        ):
+            if one(
+                cur, "SELECT schedule_id FROM train_schedules WHERE train_id=%s LIMIT 1", (train_id,)
+            ):
+                raise DatabaseError(
+                    "The route and times are locked for trains with existing departures.", 409
+                )
+        cur.execute(
+            """UPDATE trains SET train_number=%s,train_name=%s,train_type=%s,
+                   source_station_id=%s,destination_station_id=%s,departure_time=%s,arrival_time=%s
+                   WHERE train_id=%s""",
+            (
+                data["train_number"].strip().upper(),
+                data["train_name"].strip(),
+                train_type,
+                *routing,
+                train_id,
+            ),
+        )
     return jsonify({"message": "Train updated successfully."})
 
 
 @app.route("/api/trains/<int:train_id>", methods=["DELETE"])
 @api_handler
 def delete_train(train_id: int):
-    rowcount, _ = run_write("DELETE FROM trains WHERE train_id = %s", (train_id,))
-    if rowcount == 0:
-        return jsonify({"error": "Train not found."}), 404
+    # train_schedules has ON DELETE CASCADE. Preserve the timetable even when
+    # a departure has no ticket or hold to prevent deletion through another FK.
+    with transaction() as cur:
+        if not one(cur, "SELECT train_id FROM trains WHERE train_id=%s FOR UPDATE", (train_id,)):
+            return jsonify(error="Train not found."), 404
+        if one(cur, "SELECT schedule_id FROM train_schedules WHERE train_id=%s LIMIT 1", (train_id,)):
+            raise DatabaseError("A train with scheduled or past departures cannot be deleted.", 409)
+        cur.execute("DELETE FROM trains WHERE train_id=%s", (train_id,))
     return jsonify({"message": "Train deleted successfully."})
 
 
@@ -616,7 +692,8 @@ def timetable():
         stations = run_query(
             "SELECT station_id, station_code, station_name, city FROM stations ORDER BY city"
         )
-        routes = run_query("""
+        routes = run_query(
+            """
             SELECT t.train_id, t.train_number, t.train_name, t.source_station_id,
                    t.destination_station_id, t.departure_time, t.arrival_time,
                    MIN(tc.base_fare) AS starting_fare
@@ -624,12 +701,18 @@ def timetable():
             GROUP BY t.train_id, t.train_number, t.train_name, t.source_station_id,
                      t.destination_station_id, t.departure_time, t.arrival_time
             ORDER BY t.train_number
-        """)
+        """
+        )
         departures = schedule_rows({}, upcoming=now)
     except (DatabaseError, MySQLError):
         return jsonify(error="Timetable unavailable. Try again shortly."), 503
-    return jsonify(stations=stations, routes=routes, departures=departures,
-                   today=now.date().isoformat(), updated=now.isoformat())
+    return jsonify(
+        stations=stations,
+        routes=routes,
+        departures=departures,
+        today=now.date().isoformat(),
+        updated=now.isoformat(),
+    )
 
 
 def schedule_rows(filters, upcoming=None):
@@ -660,8 +743,26 @@ def schedule_rows(filters, upcoming=None):
     if only_available:
         conditions.append("ts.available_seats > 0 AND ts.status <> 'Cancelled'")
 
+    admin_fields = (
+        ""
+        if upcoming
+        else """
+            EXISTS(SELECT 1 FROM bookings b WHERE b.schedule_id=ts.schedule_id)
+              OR EXISTS(SELECT 1 FROM seat_holds h WHERE h.schedule_id=ts.schedule_id)
+              OR EXISTS(SELECT 1 FROM fare_components fc WHERE fc.schedule_id=ts.schedule_id)
+              OR EXISTS(SELECT 1 FROM schedule_coaches sc WHERE sc.schedule_id=ts.schedule_id)
+              OR EXISTS(SELECT 1 FROM quota_inventory q WHERE q.schedule_id=ts.schedule_id) AS linked,
+            EXISTS(SELECT 1 FROM bookings b WHERE b.schedule_id=ts.schedule_id
+                    AND b.booking_status<>'Cancelled') AS has_tickets,
+            EXISTS(SELECT 1 FROM schedule_coaches sc WHERE sc.schedule_id=ts.schedule_id)
+              OR EXISTS(SELECT 1 FROM quota_inventory q WHERE q.schedule_id=ts.schedule_id) AS managed,
+            (SELECT COALESCE(SUM(b.seats_booked),0) FROM bookings b WHERE b.schedule_id=ts.schedule_id
+              AND b.booking_status='Confirmed') AS booked,
+    """
+    )
     sql = f"""
         SELECT
+            {admin_fields}
             ts.schedule_id,
             ts.train_id,
             ts.class_id,
@@ -680,6 +781,8 @@ def schedule_rows(filters, upcoming=None):
             tc.total_seats,
             tc.base_fare,
             ts.journey_date,
+            COALESCE((SELECT MAX(st.day_offset) FROM train_stops st WHERE st.train_id=t.train_id
+                    AND st.station_id=t.destination_station_id),t.arrival_time<=t.departure_time) AS arrival_day,
             ts.available_seats AS unreserved,
             f.reservation, f.superfast, f.convenience, f.gst,
             GREATEST(0,ts.available_seats - (SELECT COALESCE(SUM(h.quantity),0) FROM seat_holds h
@@ -695,10 +798,16 @@ def schedule_rows(filters, upcoming=None):
         WHERE {' AND '.join(conditions)}
         ORDER BY ts.journey_date ASC, t.departure_time ASC
     """
-    results=run_query(sql, tuple(params))
-    if upcoming or g.account["role"]=="admin":
+    results = run_query(sql, tuple(params))
+    if upcoming:
         for row in results:
-            row["prices"] = {mode:[price(row,n,mode)["total"] for n in range(1,7)] for mode in ("UPI","regular")}
+            row["prices"] = {
+                mode: [price(row, n, mode)["total"] for n in range(1, 7)] for mode in ("UPI", "regular")
+            }
+    else:
+        instant = now()
+        for row in results:
+            journey_state(row, instant)
     return results
 
 
@@ -719,64 +828,98 @@ def create_schedule():
     if j_date < datetime.now(IST).date():
         raise ValueError("Cannot create a schedule for a past date.")
 
-    cls_row = run_query(
-        "SELECT class_id, total_seats FROM train_classes WHERE class_id = %s AND train_id = %s",
-        (class_id, train_id),
-        fetch="one",
-    )
-    if not cls_row:
-        raise ValueError("Selected class does not belong to the chosen train.")
+    with transaction() as cur:
+        cls = one(
+            cur,
+            """SELECT c.total_seats, t.departure_time FROM train_classes c
+                     JOIN trains t USING(train_id) WHERE c.class_id=%s AND c.train_id=%s FOR UPDATE""",
+            (class_id, train_id),
+        )
+        if not cls:
+            raise ValueError("Selected class does not belong to the chosen train.")
+        if datetime.combine(j_date, datetime.min.time()) + cls["departure_time"] <= now():
+            raise ValueError("That departure time has passed. Choose a future departure in IST.")
+        avail = data.get("available_seats")
+        seats = (
+            cls["total_seats"]
+            if avail in (None, "")
+            else parse_positive_int(avail, "Available seats", minimum=0, maximum=cls["total_seats"])
+        )
+        status = data.get("status", "Scheduled")
+        if not isinstance(status, str) or status not in VALID_SCHEDULE_STATUS:
+            raise ValueError("Choose a valid service status.")
+        cur.execute(
+            """INSERT INTO train_schedules (train_id, class_id, journey_date, available_seats, status)
+               VALUES (%s,%s,%s,%s,%s)""",
+            (train_id, class_id, j_date, seats, status),
+        )
+        schedule_id = cur.lastrowid
+    return jsonify(message="Departure created.", schedule_id=schedule_id), 201
 
-    avail = data.get("available_seats")
-    available_seats = (
-        cls_row["total_seats"]
-        if avail is None or str(avail).strip() == ""
-        else parse_positive_int(avail, "Available seats", minimum=0, maximum=cls_row["total_seats"])
-    )
-    status = (data.get("status") or "Scheduled").strip()
-    if status not in VALID_SCHEDULE_STATUS:
-        raise ValueError(f"status must be one of: {', '.join(sorted(VALID_SCHEDULE_STATUS))}.")
 
-    _, schedule_id = run_write(
-        """
-        INSERT INTO train_schedules (train_id, class_id, journey_date, available_seats, status)
-        VALUES (%s, %s, %s, %s, %s)
-        """,
-        (train_id, class_id, journey_date_str, available_seats, status),
-    )
-    return jsonify({"message": "Schedule created successfully.", "schedule_id": schedule_id}), 201
+def editable_schedule(cur, schedule_id):
+    schedule = lock_schedule(cur, schedule_id)
+    if schedule["departure_at"] <= now():
+        raise DatabaseError("Past departures are read-only.", 409)
+    return schedule
 
 
-@app.route("/api/schedules/<int:schedule_id>", methods=["PUT"])
+@app.put("/api/schedules/<int:schedule_id>")
 @api_handler
 def update_schedule(schedule_id: int):
-    data = require_fields(
-        request.get_json(silent=True),
-        ["available_seats", "status"],
-    )
+    data = require_fields(request.get_json(silent=True), ["available_seats", "status"])
     status = data["status"].strip()
     if status not in VALID_SCHEDULE_STATUS:
-        raise ValueError(f"status must be one of: {', '.join(sorted(VALID_SCHEDULE_STATUS))}.")
-    available_seats = parse_positive_int(data["available_seats"], "Available seats", minimum=0)
+        raise ValueError("Choose a valid service status.")
+    with transaction() as cur:
+        current = editable_schedule(cur, schedule_id)
+        if ("previous_seats" in data and data["previous_seats"] != current["available_seats"]) or (
+            "previous_status" in data and data["previous_status"] != current["status"]
+        ):
+            raise DatabaseError("The departure changed. Refresh and check the latest figures.", 409)
+        counts = one(
+            cur,
+            """
+            SELECT c.total_seats,
+              (SELECT COALESCE(SUM(b.seats_booked),0) FROM bookings b WHERE b.schedule_id=s.schedule_id
+                  AND b.booking_status='Confirmed') AS booked,
+              EXISTS(SELECT 1 FROM bookings b WHERE b.schedule_id=s.schedule_id
+                  AND b.booking_status<>'Cancelled') AS has_tickets,
+              (SELECT COALESCE(SUM(h.quantity),0) FROM seat_holds h WHERE h.schedule_id=s.schedule_id
+                  AND h.state='active' AND h.expires_at>UTC_TIMESTAMP(6)) AS held,
+              EXISTS(SELECT 1 FROM schedule_coaches sc WHERE sc.schedule_id=s.schedule_id)
+              OR EXISTS(SELECT 1 FROM quota_inventory q WHERE q.schedule_id=s.schedule_id) AS managed
+            FROM train_schedules s JOIN train_classes c USING(class_id) WHERE s.schedule_id=%s""",
+            (schedule_id,),
+        )
+        if status == "Cancelled" and (counts["has_tickets"] or counts["held"]):
+            raise DatabaseError(
+                "Resolve active reservations and payment holds before cancelling this service.", 409
+            )
+        seats = parse_positive_int(data["available_seats"], "Available seats", minimum=0)
+        if seats != current["available_seats"]:
+            if counts["managed"]:
+                raise DatabaseError(
+                    "This service uses a coach or quota chart. Adjust the chart instead.", 409
+                )
+            if not counts["held"] <= seats <= counts["total_seats"] - counts["booked"]:
+                raise DatabaseError(
+                    "Seat count must respect capacity, paid tickets and active payment holds.", 409
+                )
+        cur.execute(
+            "UPDATE train_schedules SET available_seats=%s, status=%s WHERE schedule_id=%s",
+            (seats, status, schedule_id),
+        )
+    return jsonify(message="Departure updated.")
 
-    rowcount, _ = run_write(
-        "UPDATE train_schedules SET available_seats = %s, status = %s WHERE schedule_id = %s",
-        (available_seats, status, schedule_id),
-    )
-    if rowcount == 0:
-        exists = run_query("SELECT schedule_id FROM train_schedules WHERE schedule_id = %s", (schedule_id,), fetch="one")
-        if not exists:
-            return jsonify({"error": "Schedule not found."}), 404
-    return jsonify({"message": "Schedule updated successfully."})
 
-
-@app.route("/api/schedules/<int:schedule_id>", methods=["DELETE"])
+@app.delete("/api/schedules/<int:schedule_id>")
 @api_handler
 def delete_schedule(schedule_id: int):
-    rowcount, _ = run_write("DELETE FROM train_schedules WHERE schedule_id = %s", (schedule_id,))
-    if rowcount == 0:
-        return jsonify({"error": "Schedule not found."}), 404
-    return jsonify({"message": "Schedule deleted successfully."})
+    with transaction() as cur:
+        editable_schedule(cur, schedule_id)
+        cur.execute("DELETE FROM train_schedules WHERE schedule_id=%s", (schedule_id,))
+    return jsonify(message="Departure deleted.")
 
 
 # ----------------------------------------------------------------------------
@@ -787,9 +930,10 @@ def delete_schedule(schedule_id: int):
 def list_passengers():
     rows = run_query(
         """
-        SELECT passenger_id, full_name, email, phone, age, gender, created_at
-        FROM passengers
-        ORDER BY passenger_id DESC
+        SELECT p.passenger_id, p.full_name, p.email, p.phone, p.age, p.gender, p.created_at,
+               EXISTS(SELECT 1 FROM accounts a WHERE a.passenger_id=p.passenger_id) AS registered,
+               (SELECT COUNT(*) FROM bookings b WHERE b.passenger_id=p.passenger_id) AS booking_count
+        FROM passengers p ORDER BY p.passenger_id DESC
         """
     )
     return jsonify(rows)
@@ -836,6 +980,14 @@ def update_passenger(passenger_id: int):
     if gender not in VALID_GENDERS:
         raise ValueError("Gender must be Male, Female, or Other.")
 
+    if run_query(
+        """SELECT a.account_id FROM accounts a JOIN passengers p USING(passenger_id)
+                     WHERE a.passenger_id=%s AND BINARY p.email<>BINARY %s""",
+        (passenger_id, email),
+        fetch="one",
+    ):
+        raise DatabaseError("A verified sign-in address cannot be changed here.", 409)
+
     rowcount, _ = run_write(
         """
         UPDATE passengers
@@ -845,7 +997,9 @@ def update_passenger(passenger_id: int):
         (data["full_name"].strip(), email, phone, age, gender, passenger_id),
     )
     if rowcount == 0:
-        exists = run_query("SELECT passenger_id FROM passengers WHERE passenger_id = %s", (passenger_id,), fetch="one")
+        exists = run_query(
+            "SELECT passenger_id FROM passengers WHERE passenger_id = %s", (passenger_id,), fetch="one"
+        )
         if not exists:
             return jsonify({"error": "Passenger not found."}), 404
     updated = run_query(
@@ -888,7 +1042,8 @@ def list_bookings():
         params.append(status.strip())
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     rows = run_query(PNR_DETAILS_SQL + where + " ORDER BY b.booking_id DESC", tuple(params))
-    return jsonify(rows)
+    instant = now()
+    return jsonify([journey_state(row, instant) for row in rows])
 
 
 @app.route("/api/bookings/pnr/<string:pnr>", methods=["GET"])
@@ -898,140 +1053,31 @@ def lookup_pnr(pnr: str):
     row = run_query(PNR_DETAILS_SQL + " WHERE " + condition, params, fetch="one")
     if not row:
         return jsonify({"error": f"No ticket found with PNR '{pnr.strip().upper()}'."}), 404
-    return jsonify(row)
+    if g.account["role"] == "admin":
+        row["travellers"] = run_query(
+            """SELECT p.full_name,c.coach_code,i.berth_no FROM booking_passengers p
+               LEFT JOIN booking_berths bb USING(booking_id,person_no)
+               LEFT JOIN berth_inventory i USING(inventory_id)
+               LEFT JOIN schedule_coaches c USING(coach_id)
+               WHERE p.booking_id=%s ORDER BY p.person_no""",
+            (row["booking_id"],),
+        )
+    return jsonify(journey_state(row))
 
 
-@app.route("/api/bookings", methods=["POST"])
-@api_handler
+@app.post("/api/bookings")
 def create_booking():
-    """
-    Book tickets inside a single ACID transaction with row locking (FOR UPDATE)
-    to prevent overbooking when concurrent requests arrive.
-    """
-    data = require_fields(
-        request.get_json(silent=True),
-        ["schedule_id", "seats_booked", "payment_mode"],
-    )
-    schedule_id = parse_positive_int(data["schedule_id"], "Schedule")
-    seats_booked = parse_positive_int(data["seats_booked"], "Seats booked", minimum=1, maximum=6)
-    if not isinstance(data["payment_mode"], str):
-        raise ValueError("Choose a payment method.")
-    payment_mode = data["payment_mode"].strip()
-    if payment_mode not in VALID_PAYMENT_MODES:
-        raise ValueError(f"payment_mode must be one of: {', '.join(sorted(VALID_PAYMENT_MODES))}.")
-
-    passenger_id = data.get("passenger_id")
-    new_passenger = data.get("new_passenger")
-    if g.account["role"] == "passenger":
-        if new_passenger or (passenger_id and str(passenger_id) != str(g.account["passenger_id"])):
-            return jsonify(error="You can only book for your own account."), 403
-        return jsonify(error="Complete passenger checkout from the review screen."), 409
-    if not passenger_id and not new_passenger:
-        raise ValueError("Select an existing passenger or enter new passenger details.")
-
-    if passenger_id:
-        passenger_id = parse_positive_int(passenger_id, "Passenger")
-    else:
-        require_fields(new_passenger, ["full_name", "email", "phone", "age", "gender"])
-        new_email = validate_email(new_passenger["email"])
-        new_phone = validate_phone(new_passenger["phone"])
-        new_age = parse_positive_int(new_passenger["age"], "Age", minimum=1, maximum=120)
-        new_gender = new_passenger["gender"].strip()
-        if new_gender not in VALID_GENDERS:
-            raise ValueError("Gender must be Male, Female, or Other.")
-
-    conn = get_connection()
-    try:
-        conn.start_transaction()
-        cursor = conn.cursor(dictionary=True)
-
-        # Lock the schedule row so two concurrent users cannot overbook
-        cursor.execute(
-            """
-            SELECT ts.schedule_id, ts.status, tc.base_fare, tc.class_code,t.train_type,
-                   f.reservation,f.superfast,f.gst,f.convenience,
-                   EXISTS(SELECT 1 FROM schedule_coaches sc WHERE sc.schedule_id=ts.schedule_id)
-                   OR EXISTS(SELECT 1 FROM quota_inventory q WHERE q.schedule_id=ts.schedule_id) AS managed,
-                   ts.available_seats - (SELECT COALESCE(SUM(h.quantity),0) FROM seat_holds h
-                   WHERE h.schedule_id=ts.schedule_id AND h.state='active'
-                   AND h.expires_at>UTC_TIMESTAMP(6)) AS available_seats,
-                   TIMESTAMP(ts.journey_date, t.departure_time) AS departure_at
-            FROM train_schedules ts
-            INNER JOIN train_classes tc ON ts.class_id = tc.class_id
-            INNER JOIN trains t ON ts.train_id = t.train_id
-            LEFT JOIN fare_components f ON f.schedule_id=ts.schedule_id AND f.quota=''
-            WHERE ts.schedule_id = %s
-            FOR UPDATE
-            """,
-            (schedule_id,),
-        )
-        schedule = cursor.fetchone()
-        if not schedule:
-            raise DatabaseError("Selected train schedule does not exist.", 404)
-        if schedule["status"] == "Cancelled":
-            raise DatabaseError("Cannot book seats on a cancelled train schedule.", 400)
-        if schedule["departure_at"].replace(tzinfo=IST) <= datetime.now(IST):
-            raise DatabaseError("Booking has closed for this departure. Choose another train.", 400)
-        if schedule.get("managed"):
-            raise DatabaseError("Use passenger checkout to choose a coach and quota.",409)
-        if schedule["available_seats"] < seats_booked:
-            raise DatabaseError(
-                f"Only {schedule['available_seats']} seat(s) available; requested {seats_booked}.",
-                409,
-            )
-
-        if not passenger_id:
-            cursor.execute(
-                "INSERT INTO passengers (full_name, email, phone, age, gender) VALUES (%s, %s, %s, %s, %s)",
-                (new_passenger["full_name"].strip(), new_email, new_phone, new_age, new_gender),
-            )
-            passenger_id = cursor.lastrowid
-        else:
-            cursor.execute("SELECT passenger_id FROM passengers WHERE passenger_id = %s", (passenger_id,))
-            if not cursor.fetchone():
-                raise DatabaseError("Selected passenger does not exist.", 404)
-
-        total_fare = price(schedule, seats_booked, payment_mode)["total"]
-        pnr = generate_code("PNR")
-        txn_ref = generate_code("TXN")
-
-        cursor.execute(
-            """
-            UPDATE train_schedules
-            SET available_seats = available_seats - %s
-            WHERE schedule_id = %s AND available_seats >= %s
-            """,
-            (seats_booked, schedule_id, seats_booked),
-        )
-        if cursor.rowcount == 0:
-            raise DatabaseError("Seat allocation failed due to concurrent booking. Please retry.", 409)
-
-        cursor.execute(
-            """
-            INSERT INTO bookings (pnr_number, passenger_id, schedule_id, seats_booked, total_fare, booking_status)
-            VALUES (%s, %s, %s, %s, %s, 'Confirmed')
-            """,
-            (pnr, passenger_id, schedule_id, seats_booked, total_fare),
-        )
-        booking_id = cursor.lastrowid
-
-        cursor.execute(
-            """
-            INSERT INTO payments (booking_id, amount, payment_mode, payment_status, transaction_ref)
-            VALUES (%s, %s, %s, 'Success', %s)
-            """,
-            (booking_id, total_fare, payment_mode, txn_ref),
-        )
-
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-    ticket = run_query(PNR_DETAILS_SQL + " WHERE b.pnr_number = %s", (pnr,), fetch="one")
-    return jsonify(ticket), 201
+    """Keep the legacy URL closed. Passenger reservations require a paid hold."""
+    if g.account["role"] != "passenger":
+        return jsonify(error="Only passengers can create reservations."), 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Invalid request."), 400
+    if data.get("new_passenger") or str(data.get("passenger_id", g.account["passenger_id"])) != str(
+        g.account["passenger_id"]
+    ):
+        return jsonify(error="You can only book for your own account."), 403
+    return jsonify(error="Complete passenger checkout from the review screen."), 409
 
 
 @app.route("/api/bookings/cancel/<string:pnr>", methods=["POST"])
@@ -1047,27 +1093,32 @@ def cancel_booking(pnr: str):
         condition, params = booking_scope(clean_pnr)
         cursor.execute(
             "SELECT booking_id, schedule_id, seats_booked, booking_status "
-            "FROM bookings b WHERE " + condition + " FOR UPDATE", params,
+            "FROM bookings b WHERE " + condition + " FOR UPDATE",
+            params,
         )
         booking = cursor.fetchone()
         if not booking:
             raise DatabaseError(f"Booking with PNR '{clean_pnr}' not found.", 404)
-        if g.account["role"] == "passenger" and departure_closed(cursor,booking["schedule_id"]):
-            raise DatabaseError("This train has departed. Online cancellation is closed.",409)
         if booking["booking_status"] == "Cancelled":
             raise DatabaseError("This ticket has already been cancelled.", 409)
+        schedule = lock_schedule(cursor, booking["schedule_id"])
+        if schedule["departure_at"] <= now():
+            raise DatabaseError("The scheduled departure time has passed. Cancellation is closed.", 409)
 
         cursor.execute(
             "UPDATE bookings SET booking_status = 'Cancelled' WHERE booking_id = %s",
             (booking["booking_id"],),
         )
+        if booking["booking_status"] == "Confirmed":
+            cursor.execute(
+                "UPDATE train_schedules SET available_seats = available_seats + %s WHERE schedule_id = %s",
+                (booking["seats_booked"], booking["schedule_id"]),
+            )
+            restore_places(cursor, booking)
+        else:
+            cursor.execute("DELETE FROM waitlist WHERE booking_id=%s", (booking["booking_id"],))
         cursor.execute(
-            "UPDATE train_schedules SET available_seats = available_seats + %s WHERE schedule_id = %s",
-            (booking["seats_booked"], booking["schedule_id"]),
-        )
-        restore_places(cursor,booking)
-        cursor.execute(
-            "UPDATE payments SET payment_status = 'Refunded' WHERE booking_id = %s",
+            "UPDATE payments SET payment_status = 'Refunded' WHERE booking_id = %s AND payment_status='Success'",
             (booking["booking_id"],),
         )
         conn.commit()
@@ -1078,12 +1129,70 @@ def cancel_booking(pnr: str):
         conn.close()
 
     updated = run_query(PNR_DETAILS_SQL + " WHERE " + condition, params, fetch="one")
-    return jsonify(updated)
+    return jsonify(journey_state(updated))
 
 
 # ----------------------------------------------------------------------------
-# 6. ANALYTICAL SQL REPORTS (READ-ONLY QUERIES)
+# 6. PASSENGER NOTICES
 # ----------------------------------------------------------------------------
+@app.get("/api/admin/notices")
+@api_handler
+def notices():
+    instant = now()
+    return jsonify(
+        run_query(
+            """SELECT announcement_id, message, published_at, expires_at,
+        CASE WHEN expires_at IS NOT NULL AND expires_at<=%s THEN 'Expired'
+             WHEN published_at>%s THEN 'Scheduled' ELSE 'Live' END AS status
+        FROM announcements ORDER BY published_at DESC, announcement_id DESC""",
+            (instant, instant),
+        )
+    )
+
+
+@app.post("/api/admin/notices")
+@api_handler
+def publish_notice():
+    data = require_fields(request.get_json(silent=True), ["message"])
+    message = data["message"].strip()
+    if len(message) > 500:
+        raise ValueError("Use up to 500 characters.")
+    # announcements uses second precision. Floor rather than rounding into the future.
+    instant = now().replace(microsecond=0)
+    expiry = data.get("expires_at")
+    if expiry:
+        try:
+            expiry = datetime.strptime(str(expiry), "%Y-%m-%dT%H:%M")
+        except ValueError:
+            raise ValueError("Enter a valid expiry date and time.") from None
+        if expiry <= instant:
+            raise ValueError("Choose an expiry time in the future (IST).")
+    _, notice_id = run_write(
+        "INSERT INTO announcements (message,published_at,expires_at) VALUES (%s,%s,%s)",
+        (message, instant, expiry or None),
+    )
+    return jsonify(announcement_id=notice_id), 201
+
+
+@app.post("/api/admin/notices/<int:notice_id>/withdraw")
+@api_handler
+def withdraw_notice(notice_id):
+    instant = now().replace(microsecond=0)
+    changed, _ = run_write(
+        """UPDATE announcements SET expires_at=%s
+                      WHERE announcement_id=%s AND (expires_at IS NULL OR expires_at>%s)""",
+        (instant, notice_id, instant),
+    )
+    if not changed:
+        raise DatabaseError("Notice already expired or removed.", 409)
+    return jsonify(message="Notice withdrawn.")
+
+
+@app.get("/api/admin/er-diagram")
+def er_diagram():
+    return jsonify(diagram_metadata())
+
+
 @app.route("/api/reports/queries", methods=["GET"])
 @api_handler
 def list_report_queries():
@@ -1107,7 +1216,9 @@ def run_report_query(key: str):
         cursor = conn.cursor(dictionary=True)
         cursor.execute(item["sql"])
         rows = serialize_rows(cursor.fetchall())
-        columns = list(cursor.column_names) if cursor.column_names else (list(rows[0].keys()) if rows else [])
+        columns = (
+            list(cursor.column_names) if cursor.column_names else (list(rows[0].keys()) if rows else [])
+        )
     finally:
         conn.close()
 

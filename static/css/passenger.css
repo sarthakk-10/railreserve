@@ -1475,3 +1475,5 @@ dialog::backdrop {
     gap: 4px;
   }
 }
+
+.stamp.past { color: #36516d; border-color: currentColor; }

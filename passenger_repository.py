@@ -71,7 +71,7 @@ def home(owner):
                 cur,
                 """SELECT message FROM announcements
                 WHERE published_at<=%s AND (expires_at IS NULL OR expires_at>%s)
-                ORDER BY published_at DESC LIMIT 3""",
+                ORDER BY published_at DESC, announcement_id DESC LIMIT 3""",
                 (now(), now()),
             ),
             disruptions=rows(
@@ -556,8 +556,10 @@ PNR_DETAILS_SQL = """
          1440*COALESCE((SELECT MAX(st.day_offset) FROM train_stops st WHERE st.train_id=t.train_id
              AND st.station_id=t.destination_station_id),t.arrival_time<=t.departure_time) AS duration,
         src.station_code  AS source_code,
+        src.city          AS source_city,
         src.station_name  AS source_name,
         dst.station_code  AS destination_code,
+        dst.city          AS destination_city,
         dst.station_name  AS destination_name,
         tc.class_code,
         tc.base_fare,
@@ -576,8 +578,39 @@ PNR_DETAILS_SQL = """
 """
 
 
-def departure_closed(cur, schedule):
-    return lock_schedule(cur, schedule)["departure_at"] <= now()
+def journey_state(row, instant=None):
+    """Timetable phase in IST, independent of the stored reservation and payment."""
+    instant = instant or now()
+    day = row["journey_date"]
+    depart = datetime.fromisoformat(day + "T" + row["departure_time"])
+    arrive = datetime.fromisoformat(day + "T" + row["arrival_time"]) + timedelta(
+        days=int(row["arrival_day"])
+    )
+    status = row.get("schedule_status", row.get("status"))
+    if status == "Cancelled":
+        phase = "Cancelled"
+    elif instant >= arrive:
+        phase = "Completed"
+    elif instant >= depart:
+        phase = "Departed"
+    else:
+        phase = status
+    row.update(
+        journey_status=phase,
+        departure_at=depart.isoformat() + "+05:30",
+        arrival_at=arrive.isoformat() + "+05:30",
+        closed=instant >= depart,
+    )
+    if "booking_status" in row:
+        reservation = row["booking_status"]
+        if reservation == "Cancelled":
+            label = "Cancelled"
+        elif status == "Cancelled":
+            label = "Service cancelled"
+        else:
+            label = phase if row["closed"] else reservation
+        row.update(ticket_status=label, can_cancel=reservation != "Cancelled" and instant < depart)
+    return row
 
 
 def ticket(owner, pnr):
@@ -606,8 +639,4 @@ def ticket(owner, pnr):
         if paid:
             options = json.loads(paid["quote"])
             t["fare"] = options.get("upi" if t["payment_mode"] == "UPI" else "regular", options)
-        t["can_cancel"] = (
-            t["booking_status"] != "Cancelled"
-            and datetime.fromisoformat(t["journey_date"] + "T" + t["departure_time"]) > now()
-        )
-        return t
+        return journey_state(t)

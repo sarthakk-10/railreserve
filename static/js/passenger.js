@@ -35,6 +35,7 @@ const images = {
   SBC: ["bengaluru", "Vidhana Soudha, Bengaluru"],
 };
 let data,
+  clockOffset = 0,
   historyRows = [],
   query,
   offers = [],
@@ -57,6 +58,7 @@ const ui = {
   home,
   strip,
   results,
+  now: () => Date.now() + clockOffset,
   get query() {
     return query;
   },
@@ -76,6 +78,8 @@ async function api(path, body) {
     "/api/" + path,
     body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {},
   );
+  const serverTime = Date.parse(res.headers.get("Date"));
+  if (Number.isFinite(serverTime)) clockOffset = serverTime - Date.now();
   if (res.status === 401) {
     location.replace("/login?counter=passenger");
     throw Error("Sign in again.");
@@ -252,12 +256,13 @@ function dashboard(q) {
     <div class="columns"><div class="stack">
     <section><div class="between"><h2>${icon("map")} Popular routes</h2><small>Based on confirmed trips</small></div><div class="photos">${photos || "No booked routes yet."}</div></section>
     <section class="card"><div class="between"><h2>${icon("train")} Upcoming trips</h2><button class="link" data-nav="bookings">My bookings →</button></div>
-    <div id="trips">${flow.upcoming()}</div></section></div>
+    <div id="trips"></div></section></div>
     <aside class="stack"><form id="pnr" class="card dark"><h2>${icon("ticket")} Check PNR status</h2><p>Find a ticket in your account.</p>
     <div class="row"><input aria-label="PNR number" name="pnr" placeholder="Enter PNR" required pattern="[a-zA-Z0-9]{1,12}" maxlength="12"><button class="primary">Check</button></div></form>
     <section class="card"><h2>${icon("bell")} Announcements</h2>${notices.map((s) => `<div class="item row"><span class="dot"></span>${escape(s)}</div>`).join("") || '<p class="muted">No current service notices.</p>'}</section>
     <section class="card"><h2>${icon("info")} Travel tips</h2><p class="item">Check the station code before booking. Some cities have several stations.</p><p class="item">Save your ticket offline before leaving for the station.</p></section></aside></div>`,
   );
+  flow.upcoming();
   const from = picker("from", q.source_id),
     to = picker("to", q.destination_id);
   $(".swap").onclick = () => {

@@ -1,32 +1,40 @@
 <section id="view-schema" class="view-section" aria-label="Operations overview">
   <div class="ops-layout">
     <section class="card board-card">
-      <div class="card-header"><h2>Departures</h2><span id="board-count" class="badge badge-info" role="status"></span></div>
-      <div class="ops-filters">
-        <input type="search" id="board-search" placeholder="Find a train, city or code" aria-label="Search departures">
-        <select aria-label="Departure filter" id="board-filter">
-          <option value="upcoming">Upcoming</option><option value="today">Today</option>
-          <option value="delayed">Delayed</option><option value="cancelled">Cancelled</option>
-          <option value="all">All dates</option>
-        </select>
+      <div class="card-header">
+        <div><h2>Departure board</h2><p class="muted">Timetable · Indian Standard Time</p></div>
+        <span id="board-count" class="badge badge-info" role="status"></span>
       </div>
+      <div class="ops-filters">
+        <input type="search" id="board-search" placeholder="Train, station or class" aria-label="Find a train, city or class">
+        <select id="board-filter" aria-label="Departure filter">
+          <option value="upcoming">Upcoming</option><option value="today">Today</option>
+          <option value="delayed">Delayed</option><option value="held">Payment holds</option>
+          <option value="full">Sold out</option><option value="departed">Departed</option>
+          <option value="completed">Completed</option><option value="cancelled">Cancelled</option>
+          <option value="all">All departures</option>
+        </select>
+        <input type="date" id="board-date" aria-label="Journey date" title="Journey date">
+      </div>
+      <div id="board-summary" hidden></div>
       <div class="ops-list" id="ops-list"><p class="muted">Loading departures…</p></div>
-      <button class="text-action" data-manage="schedules">Manage all schedules →</button>
+      <div class="board-footer"><button class="text-action" data-manage="schedules">All schedules →</button>
+        <button class="text-action" id="board-reset">Reset filters</button></div>
     </section>
     <aside class="ops-side">
       <div class="desk-photo">
-        <img src="/static/assets/photos/konkan.jpg" alt="Konkan Railway in the monsoon">
-        <div><span>Ticket desk</span><h2>Find a reservation</h2>
+        <img src="/static/assets/photos/konkan.jpg" alt="">
+        <div><span>Reservation lookup</span><h2>Find a ticket</h2>
           <form id="quick-pnr"><input aria-label="Find PNR" name="pnr" required maxlength="12" pattern="[A-Za-z0-9]{1,12}" placeholder="Enter PNR"><button class="btn btn-primary">Find</button></form>
         </div>
       </div>
       <section class="card shortcuts">
         <h2>Quick actions</h2>
-        <button data-open="book">Book a ticket <span>→</span></button>
         <button data-create="trains">Add train <span>+</span></button>
         <button data-create="stations">Add station <span>+</span></button>
         <button data-create="class">Add travel class <span>+</span></button>
-        <button id="open-mail">Connect Gmail <span>→</span></button>
+        <button data-open="notices">Publish notice <span>→</span></button>
+        <button id="open-mail">Email settings <span>→</span></button>
         <button data-manage="passengers">Find passenger <span>→</span></button>
       </section>
     </aside>

@@ -29,7 +29,7 @@ def test_direct_login_and_anonymous_access(client):
     assert 'id="passenger-form"' in html and 'id="admin-form"' in html
     assert html.count('data-switch="signup"') == 1
     assert client.get("/portal").location == "/login"
-    for path in ("bookings", "stations", "passengers", "reports/queries"):
+    for path in ("bookings", "stations", "passengers", "reports/queries", "admin/notices"):
         assert client.get("/api/" + path).status_code == 401
     assert client.post("/api/bookings", json={}).status_code == 401
 
@@ -99,10 +99,13 @@ def test_passenger_portal_and_admin_api_boundaries(passenger):
     page = passenger.get("/portal")
     assert "My bookings" in page.text
     assert "view-manage" not in page.text and "view-sqllab" not in page.text
+    assert "view-diagram" not in page.text
+    assert passenger.get("/api/admin/er-diagram").status_code == 403
     assert "book-passenger-id" not in page.text
-    for path in ("passengers", "stats", "reports/queries", "reports/queries/route_join"):
+    for path in ("passengers", "stats", "reports/queries", "reports/queries/route_join", "admin/notices"):
         assert passenger.get("/api/" + path).status_code == 403
-    for path in ("stations", "trains", "train-classes", "schedules", "passengers"):
+    for path in ("stations", "trains", "train-classes", "schedules", "passengers",
+                 "admin/notices", "admin/notices/1/withdraw"):
         assert passenger.post("/api/" + path, json={"role": "admin"}).status_code == 403
     assert passenger.delete("/api/stations/1").status_code == 403
 
@@ -216,6 +219,7 @@ def test_passenger_checkout_boundaries(passenger):
 
 
 def test_anonymous_passenger_routes(client):
+    assert client.get("/api/admin/er-diagram").status_code == 401
     for route in ("home", "intent/1", "ticket/PNR1", "ticket/PNR1.pdf"):
         assert client.get("/api/passenger/" + route).status_code == 401
     for route in ("search","coaches","review","hold","payment","release"):

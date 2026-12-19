@@ -101,7 +101,7 @@ Search by city, station name or code, or choose a departure from the board. The 
 
 **Book now** carries the chosen departure and seat count through passenger login or registration. The portal checks availability again and asks for confirmation. The server checks the departure time and remaining seats while holding the schedule lock. PNR details and bookings require authentication.
 
-The sample schedules cover the first two days after database initialization. When they run out, the board shows route times for reference and marks the route as having no service. An administrator can add future departures under **Manage → Schedules**. Reinitializing the database erases existing accounts and bookings.
+The sample schedules cover the first two days after database initialization. When they run out, the board shows route times for reference and marks the route as having no service. An administrator can add future departures under **Network → Schedules**. Reinitializing the database erases existing accounts and bookings.
 
 On the landing page, **Login** starts the train and plays synthesized sound when the browser allows audio. Use **Skip** or Escape to go straight to the counters. Reduced motion uses a short, silent fade. Opening `/login` directly bypasses the departure.
 
@@ -117,6 +117,21 @@ Open `/` for the station, `/login` for both counters, or `/login?counter=passeng
 ```bash
 python -m flask --app app create-admin admin@example.com
 ```
+
+### Admin operations
+
+- **Overview** shows upcoming trains, delays, active tickets, payment holds and successful simulated payments. Select a total to inspect the relevant departures or bookings. Each row covers one travel class. When there are no upcoming trains, **Repeat** starts a new schedule using the previous train and class.
+- **Bookings** supports PNR lookup, journey and payment filters, and printable reservation details. Only passengers can create tickets through checkout. Both roles can cancel eligible tickets before the scheduled departure. Passengers can only access their own reservations.
+- **Departed** and **Completed** follow the scheduled departure and arrival in IST, including overnight journeys. A delay flag alone does not change the scheduled cutoff. The original booking and payment records are retained. Past departures are read-only.
+- **Network** manages stations, trains, classes, schedules and passenger records. Departures with active tickets or payment holds cannot be cancelled. Route and clock changes are locked for trains with saved departures.
+- **Notices** publishes updates to the passenger home page. Each can have an expiry in IST or be withdrawn manually. The three newest active notices are shown.
+- **Reports** includes upcoming departures, revenue, occupancy, repeat passengers and stations without departures. Occupancy uses confirmed seats. Revenue uses successful simulated payments and excludes refunds.
+
+### ER diagram
+
+In the admin sidebar, choose **ER Diagram** below **Reports**. Select a diagram to explore a group of tables. Click a table or press Enter on it to highlight related tables. Expand **Relationships and key columns** to inspect composite keys. **Print / Save PDF** prints the selected diagram.
+
+The admin view reads column and key definitions from the connected MySQL database. It displays no row values. **Refresh** reloads the definitions after a migration.
 
 ### One-time sender setup for the site owner
 
@@ -134,7 +149,7 @@ python -m flask --app app connect-gmail
 
 Enter the sender address and paste the app password at the hidden prompt. The setup runs locally without a RailReserve account. Google must accept a test message to the sender before RailReserve saves the encrypted credential. All passengers can then receive signup codes and recovery links automatically. Keep `PUBLIC_URL` set to the address your users can reach. Keep secrets out of terminal command history and Git.
 
-An existing administrator can also manage the sender in **Overview → Connect Gmail** from localhost or an HTTPS deployment.
+An existing administrator can also manage the sender in **Overview → Email settings** from localhost or an HTTPS deployment.
 
 To disconnect, open the same panel, select **Disconnect** and revoke the app password in Google. If your account doesn't support app passwords, consult [Google's account requirements](https://support.google.com/accounts/answer/185833).
 
@@ -168,7 +183,7 @@ Journey duration uses the recorded destination day when present. Otherwise the n
 
 ## Passenger inventory and payments
 
-Existing installations need the two upgrade commands above and the current Python requirements. The portal uses the dates in `train_schedules` and searches the recorded origin and destination. A missing day is shown as no service. Import verified schedules before the current timetable expires. The admin can add departures under Manage → Schedules.
+Existing installations need the two upgrade commands above and the current Python requirements. The portal uses the dates in `train_schedules` and searches the recorded origin and destination. A missing day is shown as no service. Import verified schedules before the current timetable expires. The admin can add departures under Network → Schedules.
 
 * Populate `train_stops` in route order, including the destination with its arrival day offset. Weekdays in `train_running_days` use Monday as 0.
 * Seat-count services retain unassigned places. Exact selection requires a verified `coach_layouts` record, `berths` with zero-based grid coordinates, `schedule_coaches` and a `berth_inventory` row for every place. Allow space in the grid for the aisle. Reconcile historic allocations and available counts before publishing the manifest in one transaction. The application blocks an incomplete chart.
@@ -182,4 +197,4 @@ pytest -v
 ```
 
 
-The optional tests in `tests/test_passenger_live.py` need a disposable MySQL copy with a database name ending in `test`, two existing passenger profiles and a scheduled departure with capacity. Point the usual DB environment variables to that copy. Run `RAIL_TEST_COPY=yes pytest tests/test_passenger_live.py` only there. These tests commit simulated bookings.
+The optional tests in `tests/test_passenger_live.py` need a disposable MySQL copy with a database name ending in `test`, two existing passenger profiles and a scheduled departure with capacity. Include a passenger login and an administrator account to exercise both roles. Point the usual DB environment variables to that copy. Run `RAIL_TEST_COPY=yes pytest tests/test_passenger_live.py` only there. These tests commit simulated bookings.

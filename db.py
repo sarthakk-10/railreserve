@@ -59,10 +59,10 @@ def translate_mysql_error(exc: Exception) -> str:
             return "A passenger with this email is already registered."
         if "phone" in msg:
             return "A passenger with this phone number is already registered."
-        if "uq_train_class" in msg:
-            return "This class is already configured for the selected train."
         if "uq_train_class_date" in msg:
             return "A schedule for this train, class, and date already exists."
+        if "uq_train_class" in msg:
+            return "This class is already configured for the selected train."
         return "Duplicate record: an entry with these unique details already exists."
 
     if errno == 1451:

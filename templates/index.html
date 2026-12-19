@@ -4,21 +4,23 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="icon" href="/static/assets/mark.svg">
-  <title>RailReserve | {{ "Admin" if admin else "Passenger" }} portal</title>
+  <title>RailReserve | Admin portal</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
   <link rel="stylesheet" href="/static/css/admin.css">
+  <link rel="stylesheet" href="/static/css/er-diagram.css">
 </head>
-<body{% if not admin %} class="passenger-shell"{% endif %} data-role="{{ g.account.role }}">
+<body data-role="{{ g.account.role }}">
   <aside class="rail">
     <a class="rail-logo" href="/"><img width="40" height="36" src="/static/assets/mark.svg" alt="">RailReserve</a>
     <span class="rail-label">Administrator</span>
     <nav class="rail-nav" aria-label="Operations">
       {% for key, title, icon in [
         ('schema','Overview','M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z'),
-        ('book','Book ticket','M3 5h18v5a2 2 0 0 0 0 4v5H3v-5a2 2 0 0 0 0-4z M15 5v2m0 4v2m0 4v2'),
         ('pnr','Bookings','M5 4h14v18l-4-2-3 2-3-2-4 2z M9 9h6m-6 5h5'),
-        ('manage','Manage','M4 6h8m4 0h4M4 12h3m4 0h9M4 18h10m4 0h2M12 4h4v4h-4zM7 10h4v4H7zM14 16h4v4h-4z'),
-        ('sqllab','Reports','M3 3v18h18M7 16v-4m5 4V6m5 10V9')
+        ('manage','Network','M4 6h8m4 0h4M4 12h3m4 0h9M4 18h10m4 0h2M12 4h4v4h-4zM7 10h4v4H7zM14 16h4v4h-4z'),
+        ('notices','Notices','M5 16V9a7 7 0 0 1 14 0v7l2 2H3l2-2 M10 21h4 M12 6v4m0 3h.01'),
+        ('sqllab','Reports','M3 3v18h18M7 16v-4m5 4V6m5 10V9'),
+        ('diagram','ER Diagram','M8 3h8v6H8z M3 15h6v6H3z M15 15h6v6h-6z M12 9v3M6 15v-3h12v3')
       ] %}
       <button class="nav-btn" type="button" data-view="{{key}}" {% if key=='schema' %}aria-current="page"{% endif %}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="{{icon}}"/></svg>{{title}}</button>
@@ -36,8 +38,10 @@
     <header class="workspace-title">
       <div><span id="ops-date"></span><h1 id="workspace-name">Operations overview</h1></div>
       <div class="ops-actions">
+        <span id="sync-time" class="muted" role="status"></span>
         <button class="btn btn-secondary" id="refresh-desk" title="Refresh records">↻ Refresh</button>
         <button class="btn btn-primary" id="schedule-new" data-create="schedules">+ Add departure</button>
+        <button class="btn btn-primary" id="er-print" type="button" hidden disabled>Print / Save PDF</button>
       </div>
     </header>
     <!-- Live Status / Error Alert Banner -->
@@ -46,198 +50,88 @@
       <button type="button" id="alert-close" class="alert-close" aria-label="Dismiss message">&times;</button>
     </div>
 
-{% if not admin %}
-    <section class="passenger-welcome" aria-labelledby="passenger-welcome-title">
-      <div class="welcome-copy">
-        <p class="welcome-kicker"><span class="signal-dot" aria-hidden="true"></span> PASSENGER CONCOURSE <span class="kicker-rule" aria-hidden="true"></span></p>
-        <h2 id="passenger-welcome-title">Welcome aboard,<br><span>{{ (g.account.full_name.split() | first) or "traveler" }}.</span></h2>
-        <p class="welcome-description">Your journeys, tickets and travel details all start here.</p>
-        <div class="welcome-actions">
-          <button type="button" class="portal-view-action portal-primary-action" data-portal-view="book">
-            Plan a journey
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg>
-          </button>
-          <button type="button" class="portal-view-action portal-secondary-action" data-portal-view="pnr">My tickets</button>
-        </div>
-        <div class="welcome-footnote"><span aria-hidden="true">01</span> PLAN&nbsp; · &nbsp;BOOK&nbsp; · &nbsp;TRAVEL</div>
-      </div>
-      <div class="portal-art" role="img" aria-label="A blue express train waiting at an Indian railway platform">
-        <div class="portal-scene">
-          {% include 'partials/station.svg' %}
-          <div class="train">{% include 'partials/train.html' %}</div>
-          {% include 'partials/platform.svg' %}
-        </div>
-        <div class="platform-sign"><span>RAILRESERVE</span><strong>YOUR<br>JOURNEY</strong></div>
-        <span class="platform-caption"><i aria-hidden="true"></i> READY WHEN YOU ARE</span>
-      </div>
-    </section>
-{% endif %}
-
-{% if admin %}
-    <!-- Summary KPI Strip -->
     <section class="stats-grid" aria-label="Operations totals">
-      <article class="stat-card">
-        <span class="stat-label">Stations</span>
-        <strong id="stat-stations" class="stat-value">-</strong>
-      </article>
-      <article class="stat-card">
-        <span class="stat-label">Trains</span>
-        <strong id="stat-trains" class="stat-value">-</strong>
-      </article>
-      <article class="stat-card">
-        <span class="stat-label">Upcoming</span>
-        <strong id="stat-schedules" class="stat-value">-</strong>
-      </article>
-      <article class="stat-card">
-        <span class="stat-label">Confirmed tickets</span>
-        <strong id="stat-bookings" class="stat-value">-</strong>
-      </article>
-      <article class="stat-card">
-        <span class="stat-label">Booked value</span>
-        <strong id="stat-revenue" class="stat-value">-</strong>
-      </article>
+      {% for key, label, subtitle, action in [
+        ('schedules','Upcoming trains','Scheduled runs','upcoming'),
+        ('delayed','Delayed','Upcoming runs','delayed'),
+        ('bookings','Active tickets','Confirmed · upcoming','tickets'),
+        ('holds','Payment holds','Awaiting payment','holds'),
+        ('revenue','Payments received','All time · simulated','revenue')
+      ] %}
+      <button class="stat-card" type="button" data-metric="{{action}}">
+        <span class="stat-label">{{label}} <span aria-hidden="true">↗</span></span>
+        <strong id="stat-{{key}}" class="stat-value">—</strong>
+        <small>{{subtitle}}</small>
+      </button>
+      {% endfor %}
     </section>
 
-{% endif %}
-    <!-- VIEW 1: SEARCH & BOOK -->
-    <section id="view-book" class="view-section" hidden{% if not admin %} tabindex="-1"{% endif %}>
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Find a departure</h2>
-            <p class="muted">Search trains by source station, destination station, date, and coach class.</p>
-          </div>
+    <section id="view-pnr" class="view-section" hidden>
+      <div class="card register">
+        <div class="card-header wrap-header">
+          <div><h2 id="recent-bookings-title">Reservation register</h2>
+            <p class="muted">Journey status follows the timetable in IST. Cancellation closes at departure.</p></div>
+          <span id="reservation-count" class="badge badge-neutral" role="status"></span>
         </div>
-        <search>
-          <form id="search-trains-form" class="search-grid">
-            <div class="field">
-              <label for="search-source">From Station</label>
-              <select id="search-source" name="source_id">
-                <option value="">All Source Stations</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="search-dest">To Station</label>
-              <select id="search-dest" name="destination_id">
-                <option value="">All Destination Stations</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="search-date">Journey Date</label>
-              <input type="date" id="search-date" name="journey_date">
-            </div>
-            <div class="field">
-              <label for="search-class">Class</label>
-              <select id="search-class" name="class_code">
-                <option value="">All Classes</option>
-                <option value="SL">SL (Sleeper)</option>
-                <option value="3A">3A (AC 3 Tier)</option>
-                <option value="2A">2A (AC 2 Tier)</option>
-                <option value="1A">1A (First AC)</option>
-                <option value="CC">CC (Chair Car)</option>
-              </select>
-            </div>
-            <div class="search-actions">
-              <button type="submit" class="btn btn-primary">Search Trains</button>
-              <button type="button" id="reset-search-btn" class="btn btn-secondary">Show All</button>
-            </div>
-          </form>
-        </search>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <h3 id="schedules-table-title">Available Train Schedules</h3>
-          <span id="schedules-count" class="badge badge-neutral">0 schedules</span>
+        <div class="register-filters">
+          <input type="search" id="booking-search" aria-label="Find a booking" placeholder="PNR, passenger, train or station">
+          <select id="booking-status-filter" aria-label="Filter journeys">
+            <option value="">All journeys</option>
+            <option>Upcoming</option><option>Confirmed</option><option>Waitlisted</option>
+            <option>Departed</option><option>Completed</option><option>Cancelled</option>
+            <option>Service cancelled</option>
+          </select>
+          <select id="payment-filter" aria-label="Payment status">
+            <option value="">All payments</option><option>Success</option><option>Refunded</option>
+            <option>Failed</option><option>No payment</option>
+          </select>
+          <input type="date" id="booking-date" aria-label="Journey date" title="Journey date">
+          <button class="btn btn-secondary" id="booking-reset">Clear</button>
         </div>
-        <div tabindex="0" role="region" aria-labelledby="schedules-table-title" class="table-wrapper">
-          <table>
-            <thead>
-              <tr>
-                <th>Train</th>
-                <th>Route</th>
-                <th>Timings</th>
-                <th>Journey Date</th>
-                <th>Class</th>
-                <th>Fare</th>
-                <th>Seats Left</th>
-                <th>Status</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody id="schedules-tbody">
-              <tr><td colspan="9" class="empty-cell">Loading schedules...</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- VIEW 2: PNR LOOKUP & CANCELLATION -->
-    <section id="view-pnr" class="view-section"{% if not admin %} tabindex="-1"{% endif %} hidden>
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>PNR Status &amp; Ticket Cancellation</h2>
-            <p class="muted">Enter a PNR number to view ticket and payment details or cancel a reservation.</p>
-          </div>
-        </div>
-        <search>
-          <form id="pnr-search-form" class="pnr-form">
-            <div class="field pnr-input-wrap">
-              <label for="pnr-input">PNR Number</label>
-              <input type="text" id="pnr-input" name="pnr" placeholder="Enter PNR" required autocomplete="off" autocapitalize="characters" spellcheck="false">
-            </div>
-            <button type="submit" class="btn btn-primary">Check PNR</button>
-          </form>
-        </search>
-{% if admin %}
-{% endif %}
-        <div id="pnr-result-box" class="ticket-card" hidden></div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <h3 id="recent-bookings-title">{{ "All bookings" if admin else "My bookings" }}</h3>
-          <div class="inline-controls">
-            <input class="live-search" id="booking-search" type="search" aria-label="Filter bookings" placeholder="Passenger, PNR or train">
-            <label for="booking-status-filter" class="sr-only">Filter by booking status</label>
-            <select id="booking-status-filter">
-              <option value="">All Statuses</option>
-              <option value="Confirmed">Confirmed</option>
-              <option value="Cancelled">Cancelled</option>
-            </select>
-          </div>
-        </div>
+        <p class="scope-note" id="booking-scope" hidden></p>
         <div tabindex="0" role="region" aria-labelledby="recent-bookings-title" class="table-wrapper">
           <table>
-            <thead>
-              <tr>
-                <th>PNR</th>
-                <th>Passenger</th>
-                <th>Train &amp; Route</th>
-                <th>Date / Class</th>
-                <th>Seats</th>
-                <th>Fare</th>
-                <th>Status</th>
-                <th>Payment</th>
-                <th>Action</th>
-              </tr>
-            </thead>
+            <thead><tr>
+              <th>PNR / Passenger</th><th>Train / Route</th><th>Departure · IST</th>
+              <th>Journey</th><th>Fare / Payment</th><th>Details</th>
+            </tr></thead>
             <tbody id="bookings-tbody"></tbody>
           </table>
         </div>
       </div>
     </section>
 
-{% if admin %}
+    <section id="view-notices" class="view-section" hidden>
+      <div class="notice-grid">
+        <form class="card" id="notice-form">
+          <div class="card-header"><h2>New announcement</h2></div>
+          <p class="muted">The three newest active notices appear on the passenger home page.</p>
+          <label for="notice-message">Message</label>
+          <textarea id="notice-message" maxlength="500" rows="5" placeholder="Write a clear update for travellers" required></textarea>
+          <output id="notice-length" for="notice-message">0 / 500</output>
+          <label for="notice-expiry">Expires at · IST (optional)</label>
+          <input type="datetime-local" id="notice-expiry">
+          <p class="muted">Leave blank to keep it live until withdrawn.</p>
+          <button class="btn btn-primary">Publish notice</button>
+        </form>
+        <div class="card">
+          <div class="card-header wrap-header"><h2>Passenger notices</h2>
+            <select id="notice-filter" aria-label="Filter notices"><option value="">All notices</option>
+              <option>Live</option><option>Scheduled</option><option>Expired</option>
+            </select>
+          </div>
+          <div id="notices-list"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- VIEW 3: MANAGE DATA (FULL CRUD) -->
     <section id="view-manage" class="view-section" hidden>
       <div class="card">
         <div class="card-header wrap-header">
           <div>
             <h2>Network records</h2>
-            <p class="muted">Search records or select an action.</p>
+            <p class="muted">Manage routes, departures, travel classes and passenger records.</p>
           </div>
           <div class="subnav" role="group" aria-label="Manage entity type">
             <button type="button" class="subnav-btn" data-entity="stations" aria-pressed="true">Stations</button>
@@ -249,6 +143,7 @@
 
         <div class="crud-toolbar">
           <h3 id="crud-section-title">Stations</h3>
+          <select id="schedule-filter" aria-label="Departure status" hidden><option value="">All departures</option><option>Upcoming</option><option>Delayed</option><option>Departed</option><option>Completed</option><option>Cancelled</option></select>
           <input class="live-search" id="manage-search" type="search" placeholder="Filter records" aria-label="Filter records">
           <div class="inline-controls">
             <button type="button" id="crud-secondary-btn" class="btn btn-secondary" hidden>+ Add Train Class</button>
@@ -266,13 +161,14 @@
     </section>
 
     {% include 'partials/operations.html' %}
+    {% include 'partials/er_diagram.html' %}
     <!-- VIEW 5: LIVE SQL REPORTS -->
     <section id="view-sqllab" class="view-section" hidden>
       <div class="card">
         <div class="card-header">
           <div>
             <h2>Service and revenue reports</h2>
-            <p class="muted">Choose a report to see the latest figures.</p>
+            <p class="muted">Figures are based on saved services and simulated reservations.</p>
           </div>
         </div>
         <div id="sql-query-buttons" class="sql-btn-grid"></div>
@@ -292,108 +188,21 @@
         </div>
       </div>
     </section>
-{% endif %}
   </main>
 
-  <!-- MODAL 1: BOOK TICKET -->
-  <dialog id="booking-dialog" aria-labelledby="booking-dialog-title">
-    <div class="dialog-header">
-      <h2 id="booking-dialog-title">Book Train Ticket</h2>
-      <button type="button" class="icon-close" data-close-dialog="booking-dialog" aria-label="Close booking modal">&times;</button>
-    </div>
-    <form id="booking-form" class="dialog-body">
-      <input type="hidden" id="book-schedule-id">
-      <div id="book-summary-box" class="summary-strip"></div>
-
-{% if admin %}
-      <div class="field">
-        <label for="book-passenger-mode">Passenger Selection</label>
-        <select id="book-passenger-mode">
-          <option value="existing">Use Existing Registered Passenger</option>
-          <option value="new">Register New Passenger During Booking</option>
-        </select>
-      </div>
-
-      <div id="existing-passenger-wrap" class="field">
-        <label for="book-passenger-id">Choose Passenger</label>
-        <select id="book-passenger-id"></select>
-      </div>
-
-      <fieldset id="new-passenger-wrap" class="fieldset-box" hidden disabled>
-        <legend>New Passenger Details</legend>
-        <div class="two-col">
-          <div class="field">
-            <label for="new-p-name">Full Name</label>
-            <input type="text" id="new-p-name" autocomplete="name" required>
-          </div>
-          <div class="field">
-            <label for="new-p-age">Age (1–120)</label>
-            <input type="number" id="new-p-age" min="1" max="120" required>
-          </div>
-          <div class="field">
-            <label for="new-p-email">Email</label>
-            <input type="email" id="new-p-email" autocomplete="email" required>
-          </div>
-          <div class="field">
-            <label for="new-p-phone">Phone</label>
-            <input type="tel" id="new-p-phone" autocomplete="tel" pattern="[0-9+\-\s]{7,15}" required>
-          </div>
-          <div class="field">
-            <label for="new-p-gender">Gender</label>
-            <select id="new-p-gender" required>
-              <option value="Male">Male</option>
-              <option value="Female">Female</option>
-              <option value="Other">Other</option>
-            </select>
-          </div>
-        </div>
-      </fieldset>
-
-{% endif %}
-      <div class="two-col">
-        <div class="field">
-          <label for="book-seats">Seats (1–6)</label>
-          <input type="number" id="book-seats" min="1" max="6" value="1" required>
-        </div>
-        <div class="field">
-          <label for="book-payment-mode">Payment method (simulated)</label>
-          <select id="book-payment-mode" required>
-            <option value="UPI">UPI</option>
-            <option value="Credit Card">Credit Card</option>
-            <option value="Debit Card">Debit Card</option>
-            <option value="Net Banking">Net Banking</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="fare-total-bar">
-        <span>Total Payable:</span>
-        <strong id="book-total-fare">Rs 0.00</strong>
-      </div>
-
-      <div id="booking-form-error" class="inline-error" hidden></div>
-
-      <div class="dialog-footer">
-        <button type="button" class="btn btn-secondary" data-close-dialog="booking-dialog">Cancel</button>
-        <button type="submit" id="confirm-booking-btn" class="btn btn-primary">Confirm &amp; Pay</button>
-      </div>
-    </form>
-  </dialog>
-
-  <!-- MODAL 2: E-TICKET RECEIPT -->
   <dialog id="ticket-dialog" closedby="any" aria-labelledby="ticket-dialog-title">
     <div class="dialog-header">
-      <h2 id="ticket-dialog-title">E-Ticket Confirmation</h2>
+      <h2 id="ticket-dialog-title">Reservation details</h2>
       <button type="button" class="icon-close" data-close-dialog="ticket-dialog" aria-label="Close ticket dialog">&times;</button>
     </div>
     <div id="ticket-dialog-body" class="dialog-body"></div>
     <div class="dialog-footer">
-      <button type="button" id="print-ticket-btn" class="btn btn-secondary">Print Ticket</button>
-      <button type="button" class="btn btn-primary" data-close-dialog="ticket-dialog" autofocus>Done</button>
+      <button type="button" id="print-ticket-btn" class="btn btn-secondary">Print details</button>
+      <button type="button" id="void-ticket" class="btn btn-danger" hidden>Cancel ticket</button>
+      <button type="button" class="btn btn-primary" data-close-dialog="ticket-dialog" autofocus>Close</button>
     </div>
   </dialog>
 
-{% if admin %}
   <!-- MODAL 3: CRUD CREATE / EDIT -->
   <dialog id="crud-dialog" aria-labelledby="crud-dialog-title">
     <div class="dialog-header">
@@ -410,7 +219,6 @@
     </form>
   </dialog>
 
-{% endif %}
   <!-- MODAL 4: CONFIRM ACTION (DELETE / CANCEL) -->
   <dialog id="confirm-dialog" aria-labelledby="confirm-dialog-title">
     <div class="dialog-header">
@@ -428,5 +236,6 @@
   {% include "partials/mail_settings.html" %}
   <script src="{{ url_for('static', filename='js/app.js') }}" defer></script>
   <script defer src="/static/js/admin.js"></script>
+  <script defer src="/static/js/er-diagram.js"></script>
 </body>
 </html>

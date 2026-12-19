@@ -1,0 +1,32 @@
+<section id="view-diagram" class="view-section" aria-label="Entity relationship diagram" hidden>
+  <div class="card er-panel">
+    <p id="er-status" role="status">Loading table definitions…</p>
+    <div id="er-content" hidden>
+      <div class="er-toolbar">
+        <div class="er-heading">
+          <label for="er-area">Diagram</label>
+          <select id="er-area"></select>
+          <span id="er-count" role="status"></span>
+        </div>
+        <div class="er-zoom" role="group" aria-label="Diagram zoom">
+          <button type="button" id="er-out" aria-label="Zoom out">−</button>
+          <button type="button" id="er-fit" title="Fit diagram to width">Fit</button>
+          <button type="button" id="er-in" aria-label="Zoom in">+</button>
+        </div>
+      </div>
+      <h2 id="er-paper-title"></h2>
+      <div class="er-legend">
+        <span><b class="er-primary">PK</b> Primary key</span>
+        <span><b class="er-foreign">FK</b> Foreign key</span>
+        <span><b class="er-unique">UK</b> Unique key</span>
+        <span><strong>1 : N</strong> One to many</span>
+        <span><strong>1 : 1</strong> One to one</span>
+      </div>
+      <div id="er-canvas" tabindex="0" role="region" aria-label="Diagram. Scroll to explore, or use Fit to see every table."></div>
+      <details id="er-details">
+        <summary>Relationships and key columns</summary>
+        <div id="er-list"></div>
+      </details>
+    </div>
+  </div>
+</section>
